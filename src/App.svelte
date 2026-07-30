@@ -4,12 +4,22 @@
   import { commands, startFocus, startMeditation, startRelax, type RoutineCommand, type RoutineKind } from "./lib/commands";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
 
+  /** One selectable row in the duration/round picker. */
+  interface RoutineOption {
+    value: number;
+    primary: string;
+    secondary: string;
+  }
+
   let query = $state("");
   let selectedIndex = $state(0);
   let picker = $state<RoutineKind | null>(null);
   let error = $state("");
   let searchEl: HTMLInputElement | undefined = $state();
   let active = $derived($timerStore);
+
+  // --- the two navigable lists -------------------------------------------
+
   let filtered = $derived.by(() => {
     const needle = query.trim().toLowerCase();
     return !needle ? commands : commands.filter((command) =>
@@ -17,9 +27,27 @@
     );
   });
 
+  // Each option the picker can show, derived from the chosen routine kind.
+  // Building them reactively means ↑/↓/Enter logic is identical to the top list.
+  let pickerOptions = $derived.by<RoutineOption[]>(() => {
+    if (!picker) return [];
+    if (picker === "focus") {
+      return [2, 3, 4].map((rounds) => ({
+        value: rounds,
+        primary: `${rounds} rounds`,
+        secondary: `${rounds * 25} min focus`,
+      }));
+    }
+    const minutes = picker === "relax" ? [5, 10, 15, 30] : [5, 10, 15, 20];
+    return minutes.map((m) => ({ value: m, primary: `${m} minutes`, secondary: "" }));
+  });
+
+  // Which list is currently navigable + its length. selectedIndex is shared
+  // and rebound whenever the active list changes.
+  let activeList = $derived(picker ? pickerOptions : filtered);
   $effect(() => {
-    void filtered.length;
-    selectedIndex = Math.min(selectedIndex, Math.max(0, filtered.length - 1));
+    const len = activeList.length;
+    selectedIndex = len === 0 ? 0 : Math.min(selectedIndex, len - 1);
   });
 
   onMount(() => {
@@ -43,18 +71,32 @@
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
-      if (picker) { picker = null; error = ""; focusSearch(); } else hide();
-    } else if (!picker && event.key === "ArrowDown") {
-      event.preventDefault(); selectedIndex = Math.min(filtered.length - 1, selectedIndex + 1);
-    } else if (!picker && event.key === "ArrowUp") {
-      event.preventDefault(); selectedIndex = Math.max(0, selectedIndex - 1);
-    } else if (!picker && event.key === "Enter") {
+      if (picker) { closePicker(); } else hide();
+      return;
+    }
+    const len = activeList.length;
+    if (len === 0) return;
+    if (event.key === "ArrowDown") {
       event.preventDefault();
-      const command = filtered[selectedIndex];
-      if (command) openPicker(command);
+      selectedIndex = Math.min(len - 1, selectedIndex + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      selectedIndex = Math.max(0, selectedIndex - 1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (picker) {
+        const opt = pickerOptions[selectedIndex];
+        if (opt) begin(opt.value);
+      } else {
+        const command = filtered[selectedIndex];
+        if (command) openPicker(command);
+      }
     }
   }
-  function openPicker(command: RoutineCommand) { picker = command.id; error = ""; }
+
+  function openPicker(command: RoutineCommand) { picker = command.id; error = ""; selectedIndex = 0; }
+  function closePicker() { picker = null; error = ""; selectedIndex = 0; focusSearch(); }
+
   async function begin(value: number) {
     if (!picker) return;
     try {
@@ -76,24 +118,19 @@
   <div class="card">
     {#if picker}
       <section class="picker" aria-label={`${title(picker)} options`}>
-        <button class="back" type="button" onclick={() => { picker = null; focusSearch(); }}>← All routines</button>
-        {#if picker === "focus"}
-          <h1>Focus routine</h1>
-          <p>25-minute focus rounds with automatic breaks.</p>
-          <div class="options">
-            {#each [2, 3, 4] as rounds}
-              <button type="button" onclick={() => begin(rounds)}>{rounds} rounds <small>{rounds * 25} min focus</small></button>
-            {/each}
-          </div>
-        {:else}
-          <h1>{title(picker)}</h1>
-          <p>{picker === "relax" ? "Take a restorative, intentional break." : "Set aside a quiet moment for yourself."}</p>
-          <div class="options">
-            {#each picker === "relax" ? [5, 10, 15, 30] : [5, 10, 15, 20] as minutes}
-              <button class:recommended={minutes === (picker === "relax" ? 15 : 10)} type="button" onclick={() => begin(minutes)}>{minutes} minutes</button>
-            {/each}
-          </div>
-        {/if}
+        <button class="back" type="button" onclick={closePicker}>← All routines</button>
+        <h1>{picker === "focus" ? "Focus routine" : title(picker)}</h1>
+        <p>{picker === "focus" ? "25-minute focus rounds with automatic breaks." : picker === "relax" ? "Take a restorative, intentional break." : "Set aside a quiet moment for yourself."}</p>
+        <ul class="list" role="listbox">
+          {#each pickerOptions as opt, index (opt.primary)}
+            <li class:selected={index === selectedIndex} role="option" aria-selected={index === selectedIndex}>
+              <button type="button" onclick={() => begin(opt.value)}>
+                <span>{opt.primary}</span>
+                {#if opt.secondary}<small>{opt.secondary}</small>{/if}
+              </button>
+            </li>
+          {/each}
+        </ul>
         {#if error}<p class="error">{error}</p>{/if}
       </section>
     {:else}
@@ -112,7 +149,7 @@
           </li>
         {:else}<li class="empty">No matching routines</li>{/each}
       </ul>
-      <footer><kbd>↑</kbd><kbd>↓</kbd> navigate · <kbd>Enter</kbd> choose · <kbd>Esc</kbd> dismiss</footer>
+      <footer><kbd>↑</kbd><kbd>↓</kbd> navigate · <kbd>Enter</kbd> choose · <kbd>Esc</kbd> {picker ? "back" : "dismiss"}</footer>
     {/if}
   </div>
 </div>
@@ -129,5 +166,5 @@
   .active { margin:6px; width:calc(100% - 12px); background:rgba(99,179,237,.12); border:1px solid rgba(99,179,237,.25); font-size:14px; } .active > span { display:inline-flex; align-items:center; gap:8px; }
   .dot { width:8px; height:8px; border-radius:50%; background:#63b3ed; box-shadow:0 0 8px rgba(99,179,237,.8); }.divider { height:1px; background:rgba(255,255,255,.06); }.empty { padding:18px; text-align:center; color:rgba(231,233,238,.45); }
   footer { padding:10px 16px; border-top:1px solid rgba(255,255,255,.06); font-size:12px; } kbd { padding:1px 6px; border-radius:4px; background:rgba(255,255,255,.08); font:11px inherit; }
-  .picker { padding:18px; }.back { padding:0; border:0; background:none; color:#8dc8f4; cursor:pointer; font:inherit; }.picker h1 { margin:18px 0 5px; font-size:21px; }.picker p { margin:0 0 18px; color:rgba(231,233,238,.58); }.options { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }.options button { padding:14px; border:1px solid rgba(255,255,255,.1); border-radius:9px; background:rgba(255,255,255,.05); color:inherit; cursor:pointer; font:inherit; text-align:left; }.options button:hover, .options button.recommended { border-color:rgba(99,179,237,.6); background:rgba(99,179,237,.13); }.error { color:#ff9d9d !important; margin-top:14px !important; }
+  .picker { padding:18px; }.back { padding:0; border:0; background:none; color:#8dc8f4; cursor:pointer; font:inherit; }.picker h1 { margin:18px 0 5px; font-size:21px; }.picker p { margin:0 0 18px; color:rgba(231,233,238,.58); }.error { color:#ff9d9d !important; margin-top:14px !important; }
 </style>
