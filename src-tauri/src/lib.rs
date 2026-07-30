@@ -1,8 +1,8 @@
-//! Trackit — system-wide hotkey overlay for launching activities.
+//! Trackit — system-wide hotkey overlay for launching guided routines.
 //!
-//! Wires together: global shortcut → overlay toggle, the SQL plugin with the
-//! sessions migration, the notification plugin, the tray, the background
-//! timer engine, and the IPC command handlers.
+//! Wires together: global shortcut → overlay toggle, the SQLite store (sqlx
+//! migrations), the notification plugin, the tray, the background routine
+//! engine, and the IPC command handlers.
 
 mod commands;
 mod db;
@@ -85,10 +85,14 @@ pub fn run() {
         })
         .manage(timer::AppState::default())
         .invoke_handler(tauri::generate_handler![
-            commands::start_pomodoro,
-            commands::cancel_timer,
-            commands::get_timer_state,
+            commands::start_focus,
+            commands::start_relax,
+            commands::start_meditation,
+            commands::cancel_routine,
+            commands::skip_break,
+            commands::get_routine_state,
             commands::hide_overlay,
+            commands::hide_timer_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

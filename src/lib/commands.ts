@@ -1,29 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
 
-/**
- * A selectable, runnable behavior surfaced in the command bar.
- *
- * v1 ships a single default command (a 25-minute Pomodoro). The registry is
- * shaped so v2 behaviors (Quick Note, Water Tracker, Break Timer, Webhook
- * Triggers, custom durations) slot in as additional entries without changes
- * to the UI or backend dispatch.
- */
-export interface Command {
-  id: string;
+export type RoutineKind = "focus" | "relax" | "meditation";
+
+export interface RoutineCommand {
+  id: RoutineKind;
   label: string;
-  /** Extra tokens used for substring matching alongside the label. */
+  description: string;
   keywords: string[];
-  /** Invokes the matching Rust command. Throws on failure; caller handles UI dismissal. */
-  run: () => Promise<void>;
 }
 
-export const commands: Command[] = [
-  {
-    id: "pomodoro-25",
-    label: "Start Pomodoro Timer (25 min)",
-    keywords: ["pomodoro", "timer", "focus", "25"],
-    run: async () => {
-      await invoke("start_pomodoro", { durationMin: 25 });
-    },
-  },
+export const commands: RoutineCommand[] = [
+  { id: "focus", label: "Focus routine", description: "2–4 focus rounds with automatic breaks", keywords: ["pomodoro", "focus", "work", "deep"] },
+  { id: "relax", label: "Relax time", description: "A restorative timed break", keywords: ["relax", "rest", "break", "calm"] },
+  { id: "meditation", label: "Meditation", description: "A quiet, guided time block", keywords: ["meditate", "mindful", "breathe", "calm"] },
 ];
+
+export function startFocus(rounds: number) {
+  return invoke<number>("start_focus", { rounds });
+}
+
+export function startRelax(durationMin: number) {
+  return invoke<number>("start_relax", { durationMin });
+}
+
+export function startMeditation(durationMin: number) {
+  return invoke<number>("start_meditation", { durationMin });
+}

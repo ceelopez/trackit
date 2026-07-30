@@ -1,57 +1,81 @@
-//! Tauri commands invoked from the frontend.
-//!
-//! These are the IPC boundary: the overlay calls `start_pomodoro`,
-//! `cancel_timer`, `get_timer_state`, and `hide_overlay`. Everything else
-//! (the countdown thread, DB writes, notifications) happens behind them.
+//! IPC commands for launching and controlling guided routines.
+
+use std::sync::atomic::Ordering;
 
 use tauri::{AppHandle, State};
 
-use crate::db::{self, DbExt};
-use crate::timer::{self, AppState, TimerState};
+use crate::db::{self, DbExt, NewPhase};
+use crate::timer::{self, AppState, RoutineState, RuntimePhase};
 use crate::tray;
 
-/// Starts a Pomodoro session of `duration_min` minutes. Inserts a `running`
-/// session row, launches the background countdown, and returns its id.
-#[tauri::command]
-pub async fn start_pomodoro(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    duration_min: i64,
-) -> Result<i64, String> {
-    if duration_min <= 0 {
-        return Err("duration_min must be positive".into());
-    }
+const FOCUS_MINUTES: i64 = 25;
+const SHORT_BREAK_MINUTES: i64 = 5;
+const LONG_BREAK_MINUTES: i64 = 15;
 
-    // Disallow starting while one is already running — the MVP has a single
-    // engine slot. The frontend also surfaces this via the active-timer row.
-    {
-        let guard = state.timer.lock().unwrap();
-        if guard.is_some() {
-            return Err("A timer is already running".into());
+#[tauri::command]
+pub async fn start_focus(app: AppHandle, state: State<'_, AppState>, rounds: i64) -> Result<i64, String> {
+    if !(2..=4).contains(&rounds) { return Err("Focus rounds must be between 2 and 4".into()); }
+    let mut phases = Vec::new();
+    for round in 0..rounds {
+        phases.push(NewPhase { phase_type: "focus", duration_sec: FOCUS_MINUTES * 60 });
+        phases.push(NewPhase {
+            phase_type: if round == rounds - 1 { "long_break" } else { "short_break" },
+            duration_sec: if round == rounds - 1 { LONG_BREAK_MINUTES * 60 } else { SHORT_BREAK_MINUTES * 60 },
+        });
+    }
+    start(app, state, "focus", phases).await
+}
+
+#[tauri::command]
+pub async fn start_relax(app: AppHandle, state: State<'_, AppState>, duration_min: i64) -> Result<i64, String> {
+    start_single(app, state, "relax", duration_min).await
+}
+
+#[tauri::command]
+pub async fn start_meditation(app: AppHandle, state: State<'_, AppState>, duration_min: i64) -> Result<i64, String> {
+    start_single(app, state, "meditation", duration_min).await
+}
+
+async fn start_single(app: AppHandle, state: State<'_, AppState>, kind: &'static str, duration_min: i64) -> Result<i64, String> {
+    if !(5..=120).contains(&duration_min) { return Err("Duration must be between 5 and 120 minutes".into()); }
+    start(app, state, kind, vec![NewPhase { phase_type: kind, duration_sec: duration_min * 60 }]).await
+}
+
+async fn start(app: AppHandle, state: State<'_, AppState>, kind: &str, phases: Vec<NewPhase<'_>>) -> Result<i64, String> {
+    if state.routine.lock().unwrap().is_some() || state.starting.swap(true, Ordering::SeqCst) {
+        return Err("A routine is already running".into());
+    }
+    let pool = match app.db() {
+        Ok(pool) => pool,
+        Err(error) => {
+            state.starting.store(false, Ordering::SeqCst);
+            return Err(error);
         }
-    }
-
-    let pool = app.db()?;
-    let session_id = db::insert_session(&pool, "pomodoro", duration_min).await?;
-    let duration_sec = duration_min * 60;
-    timer::start_timer(&app, session_id, duration_sec);
-    Ok(session_id)
+    };
+    let inserted = db::insert_routine(&pool, kind, &phases).await;
+    let (routine_id, stored_phases) = match inserted {
+        Ok(value) => value,
+        Err(error) => {
+            state.starting.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    timer::start_routine(&app, routine_id, kind.to_owned(), stored_phases.into_iter().map(RuntimePhase::from).collect());
+    state.starting.store(false, Ordering::SeqCst);
+    Ok(routine_id)
 }
 
-/// Cancels the running timer (if any). Returns true when something was stopped.
 #[tauri::command]
-pub fn cancel_timer(app: AppHandle) -> bool {
-    timer::cancel_timer(&app)
-}
+pub fn cancel_routine(app: AppHandle) -> bool { timer::cancel_routine(&app) }
 
-/// Snapshot of the active timer, for the overlay to show on reopen.
 #[tauri::command]
-pub fn get_timer_state(app: AppHandle) -> Option<TimerState> {
-    timer::get_timer_state(&app)
-}
+pub fn skip_break(app: AppHandle) -> Result<(), String> { timer::skip_break(&app) }
 
-/// Hides the overlay window (Esc / click-away / post-run dismissal).
 #[tauri::command]
-pub fn hide_overlay(app: AppHandle) {
-    tray::hide_overlay(&app);
-}
+pub fn get_routine_state(app: AppHandle) -> Option<RoutineState> { timer::get_routine_state(&app) }
+
+#[tauri::command]
+pub fn hide_overlay(app: AppHandle) { tray::hide_overlay(&app); }
+
+#[tauri::command]
+pub fn hide_timer_window(app: AppHandle) { tray::hide_timer_window(&app); }
