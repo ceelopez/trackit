@@ -19,7 +19,7 @@ const WIDGET_MARGIN: i32 = 24;
 /// Builds the tray icon and its menu. Call once during app setup.
 pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Toggle Overlay", true, None::<&str>)?;
-    let show_timer = MenuItem::with_id(app, "show-timer", "Show Timer", true, None::<&str>)?;
+    let show_timer = MenuItem::with_id(app, "show-timer", "Show Status", true, None::<&str>)?;
     let cancel = MenuItem::with_id(app, "cancel", "End Routine", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Trackit", true, None::<&str>)?;
@@ -41,7 +41,7 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id().as_ref() {
         "toggle" => toggle_overlay(app),
         "show-timer" => show_timer_window(app),
-        // `end_active`, not `cancel_routine`: an open-ended learning tracker has
+        // `end_active`, not `cancel_routine`: an open-ended tracker has
         // no planned end, so stopping it from here records it as completed rather
         // than throwing the session away as cancelled.
         "cancel" => {

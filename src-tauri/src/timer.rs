@@ -554,9 +554,9 @@ pub fn detach_active(
         if routine.is_tracking != expected {
             restore_active(app, routine);
             return Err(if expected {
-                "The active routine is not a learning session".into()
+                "The active routine is not an open-ended activity".into()
             } else {
-                "A learning session is running; stop it instead".into()
+                "An open-ended activity is running; stop it instead".into()
             });
         }
     }
@@ -878,7 +878,11 @@ fn emit_tick(
         state.db_error = lock_or_recover(&app_state.last_db_error).clone();
     }
     let tooltip = if tracking {
-        format!("Trackit — Learning: {} elapsed", format_clock(value))
+        format!(
+            "Trackit — {}: {} elapsed",
+            display_name(&ctx.routine_type),
+            format_clock(value)
+        )
     } else {
         format!(
             "Trackit — {}: {} left",
@@ -961,6 +965,7 @@ pub fn display_name(value: &str) -> &str {
         "meditation" => "Meditation",
         "timer" => "Timer",
         "learning" => "Learning",
+        "stopwatch" => "Stopwatch",
         _ => value,
     }
 }
@@ -1141,6 +1146,7 @@ mod tests {
     fn ending_a_tracker_completes_it_while_ending_a_routine_cancels_it() {
         assert_eq!(end_status(true), ("completed", "completed"));
         assert_eq!(end_status(false), ("cancelled", "cancelled"));
+        assert_eq!(display_name("stopwatch"), "Stopwatch");
     }
 
     /// Drives a two-round focus plan through `evaluate` and asserts the sequence

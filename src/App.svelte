@@ -1,23 +1,19 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { ipc, isTauri } from "./lib/ipc";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
-  import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
   import { fuzzyScore, parseJson } from "./lib/platform";
-  import { makeNode } from "./lib/blocks";
-  import CapturePanel from "./panels/CapturePanel.svelte";
-  import WorkflowStudio from "./panels/WorkflowStudio.svelte";
+  import TodoPanel from "./panels/TodoPanel.svelte";
   import type {
-    ActiveContext, AppSettings, Capture, CommandInput, CreativeReview, Dashboard,
-    ExtensionRecord, LauncherCommand, Project, Theme, Workflow,
+    ActiveContext, AppSettings, CommandInput, Dashboard, DashboardSummary,
+    LauncherCommand, Project, Theme, Todo,
   } from "./lib/types";
 
   /** Which full-screen panel the overlay is showing, if any. Pure UI, not an IPC payload. */
-  type Panel = "dashboard" | "settings" | "capture" | "workflows" | "projects" | "extensions";
+  type Panel = "dashboard" | "settings" | "todos" | "projects";
   interface RoutineOption { value: number; primary: string; secondary: string; }
 
-  const PANELS: readonly Panel[] = ["dashboard", "settings", "capture", "workflows", "projects", "extensions"];
+  const PANELS: readonly Panel[] = ["dashboard", "settings", "todos", "projects"];
   const isPanel = (value: string): value is Panel => (PANELS as readonly string[]).includes(value);
 
   let query = $state("");
@@ -33,34 +29,27 @@
   let pickerEl = $state<HTMLDivElement>();
   let settings = $state<AppSettings>({ dailyGoalMin: 60, favoriteThreshold: 3 });
   let dashboard = $state<Dashboard | null>(null);
-  let review = $state<CreativeReview | null>(null);
-  let workflows = $state<Workflow[]>([]);
+  let dashboardSummary = $state<DashboardSummary | null>(null);
   let projects = $state<Project[]>([]);
-  let captures = $state<Capture[]>([]);
+  let todos = $state<Todo[]>([]);
   let themes = $state<Theme[]>([]);
-  let extensions = $state<ExtensionRecord[]>([]);
   let activeTheme = $state<Theme | null>(null);
   let projectName = $state("");
   let projectPath = $state("");
-  let projectWorkflow = $state("");
-  let manifestJson = $state("");
-  let extensionPath = $state("");
-  let developerMode = $state(false);
   let launcherShortcut = $state("");
-  let secretName = $state("");
-  let secretValue = $state("");
-  let unlistenShortcut: UnlistenFn | undefined;
   let activeContext = $state<ActiveContext>({ app: "", title: "", workingDirectory: "" });
-  const manifestPlaceholder = '{"manifestVersion":1,"id":"dev.yourname.tool","name":"My Tool","version":"1.0.0","minTrackitVersion":"0.1.0","permissions":[],"commands":[]}';
   let routine = $derived($timerStore);
-  let workflowRun = $derived($workflowStore);
   let filtered = $derived.by(() => commands
     .filter((command) => commandAvailable(command, activeContext))
     .map((command) => ({ command, score: fuzzyScore(command, query) }))
     .filter(({ score }) => score >= 0)
-    .sort((left, right) => query.trim()
-      ? right.score - left.score || left.command.title.localeCompare(right.command.title)
-      : left.command.category.localeCompare(right.command.category) || left.command.title.localeCompare(right.command.title))
+    .sort((left, right) => {
+      const pinned = Number(right.command.id === "system.dashboard") - Number(left.command.id === "system.dashboard");
+      if (pinned) return pinned;
+      return query.trim()
+        ? right.score - left.score || left.command.title.localeCompare(right.command.title)
+        : left.command.category.localeCompare(right.command.category) || left.command.title.localeCompare(right.command.title);
+    })
     .map(({ command }) => command));
   let pickerOptions = $derived.by<RoutineOption[]>(() => {
     if (picker === "focus") return [2, 3, 4].map((value) => ({ value, primary: `${value} rounds`, secondary: `${value * 25} min focus` }));
@@ -75,27 +64,31 @@
   $effect(() => {
     if (selectedIndex > activeListLength - 1) selectedIndex = Math.max(0, activeListLength - 1);
   });
+  // Keep keyboard navigation spatially coherent. aria-activedescendant moves
+  // the accessible highlight, but browsers do not automatically scroll that
+  // descendant into view because focus remains on the search field.
+  $effect(() => {
+    const selectedId = picker
+      ? pickerOptions[selectedIndex] && `duration-${pickerOptions[selectedIndex].value}`
+      : filtered[selectedIndex] && `command-${filtered[selectedIndex].id}`;
+    if (!selectedId) return;
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(selectedId)?.scrollIntoView({ block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  });
 
   onMount(async () => {
     initTimerStore();
-    initWorkflowStore();
     window.addEventListener("keydown", onKeydown);
     window.addEventListener("focus", refreshLauncher);
     await refreshLauncher();
     await applyActiveTheme();
-    if ("__TAURI_INTERNALS__" in window) {
-      unlistenShortcut = await listen<string>("trackit://shortcut-command", async (event) => {
-        const command = commands.find((item) => item.id === event.payload);
-        if (command) await runCommand(command);
-      });
-    }
   });
   onDestroy(() => {
     destroyTimerStore();
-    destroyWorkflowStore();
     window.removeEventListener("keydown", onKeydown);
     window.removeEventListener("focus", refreshLauncher);
-    unlistenShortcut?.();
   });
 
   function commandAvailable(command: LauncherCommand, context: ActiveContext) {
@@ -106,20 +99,26 @@
   }
   async function refreshLauncher() {
     try {
-      [commands, activeContext] = await Promise.all([
+      [commands, activeContext, todos] = await Promise.all([
         ipc.listLauncherCommands(),
         ipc.getActiveContext(),
+        ipc.listTodos(500, true),
       ]);
       selectedIndex = 0;
       focusSearch();
     } catch (reason) {
       if (!("__TAURI_INTERNALS__" in window)) {
         commands = [
-          { id:"preview.capture",sourceKind:"builtin",title:"Quick capture",description:"Save an idea without leaving your work",keywords:'["note","idea"]',category:"Create",icon:"+",actionKind:"panel",actionRef:"capture",inputSchema:"" },
-          { id:"preview.workflow",sourceKind:"builtin",title:"Workflow studio",description:"Build and manage automations",keywords:'["automation","script"]',category:"System",icon:"W",actionKind:"panel",actionRef:"workflows",inputSchema:"" },
+          { id:"system.todos",sourceKind:"builtin",title:"Todo list",description:"Capture and complete tasks",keywords:'["todo","task"]',category:"Create",icon:"✓",actionKind:"panel",actionRef:"todos",inputSchema:"" },
           { id:"preview.project",sourceKind:"builtin",title:"Project modes",description:"Launch a complete creative context",keywords:'["project","workspace"]',category:"System",icon:"P",actionKind:"panel",actionRef:"projects",inputSchema:"" },
           { id:"preview.focus",sourceKind:"builtin",title:"Focus routine",description:"High-leverage focus blocks with breaks",keywords:'["focus","work"]',category:"Execution",icon:"◎",actionKind:"routine",actionRef:"focus",inputSchema:"" },
-          { id:"preview.review",sourceKind:"builtin",title:"Creative review",description:"Review activity, output, and captured ideas",keywords:'["dashboard"]',category:"Insights",icon:"D",actionKind:"panel",actionRef:"dashboard",inputSchema:"" },
+          { id:"builtin.timer",sourceKind:"builtin",title:"Timer",description:"A simple countdown for anything",keywords:'["timer","countdown","alarm"]',category:"Tools",icon:"T",actionKind:"routine",actionRef:"timer",inputSchema:"" },
+          { id:"builtin.stopwatch",sourceKind:"builtin",title:"Stopwatch",description:"Track elapsed time without setting a duration",keywords:'["stopwatch","elapsed","count up"]',category:"Tools",icon:"S",actionKind:"routine",actionRef:"stopwatch",inputSchema:"" },
+          { id:"system.dashboard",sourceKind:"builtin",title:"Dashboard",description:"Review focus, tasks, and projects",keywords:'["dashboard"]',category:"Insights",icon:"D",actionKind:"panel",actionRef:"dashboard",inputSchema:"" },
+        ];
+        todos = [
+          { id: 1, todoType: "todo", content: "Shape the next video outline", projectName: "YouTube", projectColor: "#d49be8", tags: "[]", createdAt: new Date().toISOString() },
+          { id: 2, todoType: "todo", content: "Review the launcher interaction", categoryName: "Next actions", categoryColor: "#78d6aa", tags: "[]", createdAt: new Date().toISOString() },
         ];
         error = "";
       } else error = message(reason, "Could not load commands.");
@@ -176,17 +175,8 @@
         await openPanel(command.actionRef);
         return;
       }
-      if (command.actionKind === "workflow") {
-        await ipc.runWorkflow(command.actionRef, input, "launcher");
-        await hide();
-        return;
-      }
-      if (command.actionKind === "extension") {
-        await ipc.runExtensionCommand(command.actionRef, input);
-        await hide();
-        return;
-      }
       if (command.actionRef === "learning") { await ipc.startLearning(); await hide(); return; }
+      if (command.actionRef === "stopwatch") { await ipc.startStopwatch(); await hide(); return; }
       picker = command.actionRef;
       selectedIndex = 0;
       // Move focus onto the duration list so its highlighted option is announced.
@@ -212,18 +202,17 @@
     panel = next; picker = null; query = ""; error = ""; notice = "";
     if (!isTauri) return;
     if (next === "dashboard") {
-      [dashboard, review, captures] = await Promise.all([
-        ipc.getDashboard(), ipc.creativeReview(), ipc.listCaptures(8),
+      [dashboard, dashboardSummary] = await Promise.all([
+        ipc.getDashboard(), ipc.getDashboardSummary(),
       ]);
     }
-    // CapturePanel and WorkflowStudio load their own data on mount.
-    if (next === "projects") { await Promise.all([loadProjects(), loadWorkflows()]); }
+    // TodoPanel loads its own data on mount.
+    if (next === "projects") await loadProjects();
     if (next === "settings") {
-      [settings, themes, activeTheme, extensions, launcherShortcut] = await Promise.all([
-        ipc.getSettings(), ipc.listThemes(), ipc.getActiveTheme(), ipc.listExtensions(), ipc.getLauncherShortcut(),
+      [settings, themes, activeTheme, launcherShortcut] = await Promise.all([
+        ipc.getSettings(), ipc.listThemes(), ipc.getActiveTheme(), ipc.getLauncherShortcut(),
       ]);
     }
-    if (next === "extensions") extensions = await ipc.listExtensions();
   }
   function closePanel() {
     panel = null; error = ""; notice = "";
@@ -232,33 +221,31 @@
     focusSearch();
     void refreshLauncher();
   }
-  async function loadWorkflows() { workflows = await ipc.listWorkflows(); }
   async function loadProjects() { projects = await ipc.listProjects(); }
-  async function runWorkflow(id: string) {
-    try { await ipc.runWorkflow(id, null, "studio"); await hide(); }
-    catch (reason) { error = message(reason, "Could not run workflow."); }
-  }
   async function saveProject() {
     try {
       await ipc.saveProject({
         id: null, name: projectName, description: "", color: "#78b9e8",
-        rootPath: projectPath || null, workflowId: projectWorkflow || null,
+        rootPath: projectPath || null,
       });
-      projectName = ""; projectPath = ""; projectWorkflow = ""; notice = "Project mode created."; await loadProjects();
+      projectName = ""; projectPath = ""; notice = "Project created."; await loadProjects();
     } catch (reason) { error = message(reason, "Could not save project."); }
   }
   async function launchProject(project: Project) {
-    if (project.workflowId) { await runWorkflow(project.workflowId); return; }
-    if (project.rootPath) {
-      const saved = await ipc.saveWorkflow({
-        id: null, name: `${project.name} mode`, description: `Open ${project.name}`, icon: "P", keywords: ["project"],
-        definition: { version: 1, nodes: [makeNode("open", "Open project", { target: project.rootPath })] }, enabled: true,
-      });
-      await ipc.saveProject({ ...project, rootPath: project.rootPath ?? null, workflowId: saved.id });
-      await runWorkflow(saved.id);
-    }
+    if (!project.rootPath) { error = "Add a root folder or project file first."; return; }
+    try { await ipc.openPath(project.rootPath); await hide(); }
+    catch (reason) { error = message(reason, "Could not open project."); }
   }
   async function removeProject(id: string) { await ipc.deleteProject(id); await loadProjects(); }
+  async function refreshTodos() {
+    if (isTauri) todos = await ipc.listTodos(500, true);
+  }
+  async function toggleTodo(todo: Todo) {
+    try {
+      await ipc.setTodoCompleted(todo.id, !todo.completedAt);
+      await refreshTodos();
+    } catch (reason) { error = message(reason, "Could not update todo."); }
+  }
   async function saveSettings() {
     try {
       await ipc.saveSettings(settings.dailyGoalMin, settings.favoriteThreshold);
@@ -266,12 +253,6 @@
       notice = "Settings and launcher shortcut saved.";
     }
     catch (reason) { error = message(reason, "Could not save settings."); }
-  }
-  async function saveSecret() {
-    try {
-      await ipc.setSecret(secretName, secretValue);
-      secretValue = ""; notice = `Secret “${secretName}” stored in the operating-system credential vault.`;
-    } catch (reason) { error = message(reason, "Could not store secret."); }
   }
   async function selectTheme(theme: Theme) {
     await ipc.setActiveTheme(theme.id); activeTheme = theme; applyTheme(theme); notice = `${theme.name} applied.`;
@@ -284,29 +265,8 @@
     const root = document.documentElement;
     for (const [key, value] of Object.entries(tokens)) root.style.setProperty(`--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`, value);
   }
-  async function installManifest() {
-    try {
-      await ipc.installExtensionManifest(manifestJson, developerMode);
-      extensions = await ipc.listExtensions(); manifestJson = ""; notice = "Extension manifest installed. Review and grant its permissions before use.";
-      await refreshLauncher();
-    } catch (reason) { error = message(reason, "Could not install extension."); }
-  }
-  async function installBundle() {
-    try {
-      await ipc.installExtensionBundle(extensionPath, developerMode);
-      extensions = await ipc.listExtensions(); extensionPath = ""; notice = "Extension bundle installed. Review and grant its declared permissions.";
-      await refreshLauncher();
-    } catch (reason) { error = message(reason, "Could not install extension bundle."); }
-  }
-  async function grantAll(extension: ExtensionRecord) {
-    const manifest = parseJson<{ permissions?: string[] }>(extension.manifest, {});
-    await ipc.grantExtensionPermissions(extension.id, manifest.permissions ?? []);
-    notice = `Permissions granted to ${extension.name}.`;
-  }
-  async function removeExtension(id: string) { await ipc.uninstallExtension(id); extensions = await ipc.listExtensions(); await refreshLauncher(); }
   async function stopActive() {
-    if (workflowRun?.status === "running") await ipc.cancelWorkflow();
-    else if (routine?.isTracking) await ipc.stopLearning();
+    if (routine?.isTracking) await ipc.stopTracker();
     else if (routine) await ipc.cancelRoutine();
   }
   async function hide() { try { await ipc.hideOverlay(); } catch { /* browser preview */ } }
@@ -320,55 +280,37 @@
   const setError = (reason: unknown, fallback: string) => { error = message(reason, fallback); };
 </script>
 
-<div class="overlay" role="dialog" aria-modal="true" aria-label="Trackit workflow command center">
-  <section class:wide={panel === "workflows"} class="card">
+<div class="overlay" role="dialog" aria-modal="true" aria-label="Trackit command center">
+  <section class:has-todo-companion={!panel && !picker && !pendingCommand && todos.length > 0} class="card">
     {#if panel}
       <header class="panel-nav">
         <button class="ghost" type="button" onclick={closePanel}>← Command center</button>
         <span>Trackit</span>
       </header>
 
-      {#if panel === "capture"}
-        <CapturePanel {onNotice} onError={setError} />
-
-      {:else if panel === "workflows"}
-        <WorkflowStudio
-          {commands}
-          {onNotice}
-          onError={setError}
-          onLauncherChanged={refreshLauncher}
-          onRun={runWorkflow}
-        />
+      {#if panel === "todos"}
+        <TodoPanel {onNotice} onError={setError} onChanged={refreshTodos} />
 
       {:else if panel === "projects"}
         <div class="panel">
-          <div class="panel-title"><div><p class="eyebrow">CONTEXTS</p><h1>Project modes</h1><p>One command opens the working context, not just one app.</p></div><span class="panel-icon">P</span></div>
-          <div class="project-form"><input bind:value={projectName} placeholder="Project name" /><input bind:value={projectPath} placeholder="Root folder or project file" /><select bind:value={projectWorkflow}><option value="">Open the root path only</option>{#each workflows as workflow}<option value={workflow.id}>Run: {workflow.name}</option>{/each}</select><button class="primary" onclick={saveProject}>Create mode</button></div>
-          <div class="project-grid">{#each projects as project}<article style={`--project:${project.color}`}><span class="project-dot"></span><div><h3>{project.name}</h3><p>{project.description || project.rootPath || "Workflow-backed project"}</p></div><div class="button-row"><button class="secondary" onclick={() => launchProject(project)}>Launch</button><button type="button" class="icon-button" aria-label={`Delete project ${project.name}`} onclick={() => removeProject(project.id)}><span aria-hidden="true">×</span></button></div></article>{:else}<p class="empty">No project modes yet.</p>{/each}</div>
+          <div class="panel-title"><div><p class="eyebrow">PROJECTS</p><h1>Project launcher</h1><p>Keep important folders and project files one shortcut away.</p></div><span class="panel-icon">P</span></div>
+          <div class="project-form"><input bind:value={projectName} placeholder="Project name" /><input bind:value={projectPath} placeholder="Root folder or project file" /><button class="primary" onclick={saveProject}>Add project</button></div>
+          <div class="project-grid">{#each projects as project}<article style={`--project:${project.color}`}><span class="project-dot"></span><div><h3>{project.name}</h3><p>{project.description || project.rootPath || "No path configured"}</p></div><div class="button-row"><button class="secondary" onclick={() => launchProject(project)} disabled={!project.rootPath}>Open</button><button type="button" class="icon-button" aria-label={`Delete project ${project.name}`} onclick={() => removeProject(project.id)}><span aria-hidden="true">×</span></button></div></article>{:else}<p class="empty">No projects yet.</p>{/each}</div>
         </div>
 
       {:else if panel === "dashboard"}
         <div class="panel">
-          <div class="panel-title"><div><p class="eyebrow">TODAY</p><h1>Creative review</h1><p>Evidence of output—not productivity theater.</p></div><span class="streak">{dashboard?.currentStreak ?? 0}<small>day rhythm</small></span></div>
+          <div class="panel-title"><div><p class="eyebrow">TODAY</p><h1>Dashboard</h1><p>Your focus, tasks, and projects at a glance.</p></div><span class="streak">{dashboard?.currentStreak ?? 0}<small>day rhythm</small></span></div>
           <div class="stat-grid">
             <div><small>Focused today</small><strong>{duration(dashboard?.todaySec ?? 0)}</strong><em>{dashboard?.todayCount ?? 0} sessions</em></div>
-            <div><small>Workflows finished</small><strong>{review?.completedWorkflows ?? 0}</strong><em>{review?.failedWorkflows ?? 0} need attention</em></div>
-            <div><small>Ideas captured</small><strong>{review?.capturesToday ?? 0}</strong><em>{review?.projectsTouched ?? 0} projects touched</em></div>
+            <div><small>Todos completed</small><strong>{dashboardSummary?.todosCompletedToday ?? 0}</strong><em>{dashboardSummary?.todosCreatedToday ?? 0} added today</em></div>
+            <div><small>Projects touched</small><strong>{dashboardSummary?.projectsTouched ?? 0}</strong><em>through tasks</em></div>
           </div>
           <div class="goal"><span style={`width:${Math.min(100, ((dashboard?.todaySec ?? 0) / ((dashboard?.dailyGoalMin ?? 60) * 60)) * 100)}%`}></span></div>
           <div class="review-columns">
-            <section><h2>Workflow receipts</h2>{#each review?.recentRuns ?? [] as run}<article class="receipt"><span class:success={run.status === "completed"} class:failed={run.status === "failed"}></span><div><strong>{run.workflowName}</strong><small>{run.status}{run.error ? ` · ${run.error}` : ""}</small></div><time>{new Date(run.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></article>{:else}<p class="empty">No workflows run today.</p>{/each}</section>
-            <section><h2>Recent ideas</h2>{#each review?.recentCaptures ?? [] as capture}<article class="idea"><p>{capture.content}</p><small>{capture.captureType} · {new Date(capture.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></article>{:else}<p class="empty">Capture an idea without leaving your work.</p>{/each}</section>
+            <section><h2>Recent focus</h2>{#each dashboard?.recent ?? [] as activity}<article class="receipt"><span class:success={activity.status === "completed"}></span><div><strong>{title(activity.kind)}</strong><small>{activity.status} · {duration(activity.durationSec)}</small></div><time>{new Date(activity.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></article>{:else}<p class="empty">No focus activity yet.</p>{/each}</section>
+            <section><h2>Recent todos</h2>{#each dashboardSummary?.recentTodos ?? [] as todo}<article class:done={Boolean(todo.completedAt)} class="idea"><p>{todo.content}</p><small>{todo.completedAt ? "Completed" : "Open"} · {new Date(todo.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></article>{:else}<p class="empty">Add a todo to begin.</p>{/each}</section>
           </div>
-        </div>
-
-      {:else if panel === "extensions"}
-        <div class="panel">
-          <div class="panel-title"><div><p class="eyebrow">DEVELOPER MODE</p><h1>Local extensions</h1><p>Install manifest-driven commands. Permissions begin revoked.</p></div><span class="panel-icon">E</span></div>
-          <div class="bundle-row"><input bind:value={extensionPath} placeholder="Path to .trackit-extension or Developer Mode directory" /><button class="primary" onclick={installBundle}>Install bundle</button></div>
-          <textarea class="manifest" bind:value={manifestJson} spellcheck="false" placeholder={manifestPlaceholder}></textarea>
-          <div class="button-row"><label class="check"><input type="checkbox" bind:checked={developerMode} /> Developer hot reload</label><button class="primary" onclick={installManifest}>Review and install</button></div>
-          <div class="stack">{#each extensions as extension}<article class="extension-card"><span class="mini-icon">E</span><div><strong>{extension.name} <small>v{extension.version}</small></strong><p>{parseJson<{ permissions?: string[] }>(extension.manifest, {}).permissions?.join(" · ") || "No elevated permissions"}</p></div><button class="secondary" onclick={() => grantAll(extension)}>Grant declared</button><button type="button" class="icon-button" aria-label={`Uninstall ${extension.name}`} onclick={() => removeExtension(extension.id)}><span aria-hidden="true">×</span></button></article>{:else}<p class="empty">No local extensions installed.</p>{/each}</div>
         </div>
 
       {:else if panel === "settings"}
@@ -377,9 +319,8 @@
           <div class="setting"><div><strong>Daily creative goal</strong><small>Used only in your private review.</small></div><select bind:value={settings.dailyGoalMin}>{#each [30,60,90,120] as value}<option value={value}>{value} minutes</option>{/each}</select></div>
           <div class="setting"><div><strong>Favorite threshold</strong><small>Promote commands after repeated use.</small></div><select bind:value={settings.favoriteThreshold}>{#each [1,2,3,5,10] as value}<option value={value}>{value} launches</option>{/each}</select></div>
           <div class="setting"><div><strong>Command center shortcut</strong><small>Re-registers immediately and reports OS conflicts.</small></div><input class="shortcut-input" bind:value={launcherShortcut} placeholder="Alt+Shift+Space" /></div>
-          <div class="setting secret-setting"><div><strong>Credential vault</strong><small>Store API and OBS secrets by reference; values never enter Trackit’s database.</small></div><span><input bind:value={secretName} placeholder="secret-name" /><input type="password" bind:value={secretValue} placeholder="value" /><button class="secondary" onclick={saveSecret}>Store</button></span></div>
           <h2>Theme</h2><div class="theme-grid">{#each themes as theme}<button class:active-theme={activeTheme?.id === theme.id} onclick={() => selectTheme(theme)} style={`--swatch:${parseJson<Record<string,string>>(theme.tokens, {}).accent ?? "#78b9e8"};--theme-bg:${parseJson<Record<string,string>>(theme.tokens, {}).surface ?? "#151b29"}`}><span></span><strong>{theme.name}</strong><small>{theme.builtIn ? "Built in" : "Custom"}</small></button>{/each}</div>
-          <div class="button-row settings-actions"><button class="primary" onclick={saveSettings}>Save settings</button><button class="secondary" onclick={() => openPanel("extensions")}>Manage extensions</button></div>
+          <div class="button-row settings-actions"><button class="primary" onclick={saveSettings}>Save settings</button></div>
         </div>
       {/if}
       {#if notice}<p class="notice">{notice}</p>{/if}
@@ -456,24 +397,39 @@
         />
         <kbd>Esc</kbd>
       </header>
-      {#if workflowRun || routine}
+      {#if routine}
         <button class="active-work" onclick={stopActive}>
           <span class="pulse"></span>
-          <span><strong>{workflowRun?.workflowName ?? title(routine?.routineType ?? "")}</strong><small>{workflowRun?.currentStep ?? title(routine?.phaseType ?? "")}</small></span>
-          <span>{workflowRun ? `${workflowRun.currentIndex + 1}/${workflowRun.stepCount}` : clock(routine?.isTracking ? routine.elapsedSec : routine?.remainingSec ?? 0)} · stop</span>
+          <span><strong>{title(routine.routineType)}</strong><small>{title(routine.phaseType)}</small></span>
+          <span>{clock(routine.isTracking ? routine.elapsedSec : routine.remainingSec)} · stop</span>
         </button>
       {/if}
-      <div class="command-list" id="command-list" role="listbox" aria-label="Commands">
-        {#each filtered as command, index (command.id)}
-          {#if index === 0 || command.category !== filtered[index - 1]?.category}<div class="group-label">{command.category}</div>{/if}
-          <!-- No onmouseenter: moving the mouse used to overwrite the keyboard
-               highlight, so an arrow-key selection jumped under the cursor. -->
-          <button type="button" id={`command-${command.id}`} class:selected={selectedIndex === index} role="option" aria-selected={selectedIndex === index} onclick={() => runCommand(command)}>
-            <span class="command-icon" aria-hidden="true">{command.icon}</span>
-            <span class="command-copy"><strong>{command.title}</strong><small>{command.description}</small></span>
-            {#if command.shortcut}<kbd>{command.shortcut}</kbd>{:else}<span class="source">{command.sourceKind === "builtin" ? "" : command.sourceKind}</span>{/if}
-          </button>
-        {:else}<p class="empty">No command matches “{query}”. Build it in Workflow Studio.</p>{/each}
+      <div class="launcher-content">
+        <div class="command-list" id="command-list" role="listbox" aria-label="Commands">
+          {#each filtered as command, index (command.id)}
+            {#if index === 0 || command.category !== filtered[index - 1]?.category}<div class="group-label">{command.category}</div>{/if}
+            <!-- No onmouseenter: moving the mouse used to overwrite the keyboard
+                 highlight, so an arrow-key selection jumped under the cursor. -->
+            <button type="button" id={`command-${command.id}`} class:selected={selectedIndex === index} role="option" aria-selected={selectedIndex === index} onclick={() => runCommand(command)}>
+              <span class="command-icon" aria-hidden="true">{command.icon}</span>
+              <span class="command-copy"><strong>{command.title}</strong><small>{command.description}</small></span>
+              {#if command.shortcut}<kbd>{command.shortcut}</kbd>{:else}<span class="source">{command.sourceKind === "builtin" ? "" : command.sourceKind}</span>{/if}
+            </button>
+          {:else}<p class="empty">No command matches “{query}”.</p>{/each}
+        </div>
+        {#if todos.length}
+          <aside class="todo-companion" aria-label="Todo list">
+            <div class="todo-companion-title"><div><p class="eyebrow">TODOS</p><h2>{todos.filter((todo) => !todo.completedAt).length} open</h2></div><button class="ghost" type="button" onclick={() => openPanel("todos")}>View all</button></div>
+            <div class="todo-companion-list">
+              {#each todos as todo (todo.id)}
+                <button class:completed={Boolean(todo.completedAt)} type="button" aria-pressed={Boolean(todo.completedAt)} onclick={() => toggleTodo(todo)}>
+                  <i>{todo.completedAt ? "✓" : ""}</i>
+                  <span><strong>{todo.content}</strong><small>{todo.projectName ?? todo.categoryName ?? "Inbox"}</small></span>
+                </button>
+              {/each}
+            </div>
+          </aside>
+        {/if}
       </div>
       {#if error}<p class="error">{error}</p>{/if}
       <footer><span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span><kbd>↵</kbd> Run</span><span>{activeContext.app ? `${activeContext.app} · ` : ""}{commands.length} commands · local-first</span></footer>

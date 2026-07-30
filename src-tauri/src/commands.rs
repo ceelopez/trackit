@@ -86,6 +86,19 @@ pub async fn start_timer(
 
 #[tauri::command]
 pub async fn start_learning(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    start_tracker(app, state, "learning").await
+}
+
+#[tauri::command]
+pub async fn start_stopwatch(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    start_tracker(app, state, "stopwatch").await
+}
+
+async fn start_tracker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: &'static str,
+) -> Result<i64, String> {
     if lock_or_recover(&state.routine).is_some() || state.starting.swap(true, Ordering::SeqCst) {
         return Err("A routine is already running".into());
     }
@@ -98,9 +111,9 @@ pub async fn start_learning(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
     let inserted = db::insert_routine(
         &pool,
-        "learning",
+        kind,
         &[NewPhase {
-            phase_type: "learning",
+            phase_type: kind,
             duration_sec: 0,
         }],
     )
@@ -116,10 +129,10 @@ pub async fn start_learning(app: AppHandle, state: State<'_, AppState>) -> Resul
         .into_iter()
         .next()
         .map(RuntimePhase::from)
-        .ok_or("learning phase missing");
+        .ok_or_else(|| format!("{kind} phase missing"));
     let started = match first {
-        Ok(phase) => timer::start_tracker(&app, routine_id, "learning".into(), phase),
-        Err(error) => Err(error.to_owned()),
+        Ok(phase) => timer::start_tracker(&app, routine_id, kind.into(), phase),
+        Err(error) => Err(error),
     };
     state.starting.store(false, Ordering::SeqCst);
     abandon_on_error(&pool, routine_id, started).await?;
@@ -215,9 +228,9 @@ pub async fn cancel_routine(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Stops an open-ended learning session, recording it as completed.
+/// Stops an open-ended activity, recording it as completed.
 #[tauri::command]
-pub async fn stop_learning(app: AppHandle) -> Result<(), String> {
+pub async fn stop_tracker(app: AppHandle) -> Result<(), String> {
     let task = timer::detach_active(&app, Some(true))?.ok_or("No activity is running")?;
     timer::persist_finish(&app, task).await;
     Ok(())

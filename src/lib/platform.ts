@@ -12,7 +12,7 @@ import type { LauncherCommand } from "./types";
  * Parses JSON that came from the database, falling back rather than throwing.
  *
  * The `as T` is an unchecked assertion, not validation — every caller is reading
- * a string a user or an extension author wrote, so treat the result as a hint
+ * a string from local command data, so treat the result as a hint
  * about shape rather than a guarantee. `CommandInput` is deliberately declared
  * with all-optional fields for this reason.
  */

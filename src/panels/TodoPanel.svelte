@@ -1,27 +1,19 @@
-<!--
-  Capture inbox: jot an idea, tag it to a project and category, review recent ones.
-
-  Owns its own form state and loads its own data, so App.svelte no longer carries
-  ten variables and four handlers that only this panel uses. It reports outcomes
-  upward through `onNotice`/`onError` rather than reaching into shared state.
--->
 <script lang="ts">
   import { onMount } from "svelte";
   import { ipc, isTauri } from "../lib/ipc";
-  import type { Capture, CaptureCategory, Project } from "../lib/types";
+  import type { Project, Todo, TodoCategory } from "../lib/types";
 
   interface Props {
     onNotice: (message: string) => void;
     onError: (reason: unknown, fallback: string) => void;
+    onChanged?: () => void;
   }
-  let { onNotice, onError }: Props = $props();
+  let { onNotice, onError, onChanged = () => {} }: Props = $props();
 
   let projects = $state<Project[]>([]);
-  let categories = $state<CaptureCategory[]>([]);
-  let captures = $state<Capture[]>([]);
-
+  let categories = $state<TodoCategory[]>([]);
+  let todos = $state<Todo[]>([]);
   let content = $state("");
-  let captureType = $state("text");
   let projectId = $state("");
   let categoryId = $state("");
   let tags = $state("");
@@ -33,29 +25,31 @@
   let showCategoryCreator = $state(false);
   let newCategoryName = $state("");
   let newCategoryColor = $state("#78b9e8");
-
   let contentEl = $state<HTMLTextAreaElement>();
 
   onMount(async () => {
-    // Focus straight away: the whole point of this panel is capturing a thought
-    // before it evaporates.
     contentEl?.focus();
     if (!isTauri) return;
     try {
-      [projects, captures, categories] = await Promise.all([
+      [projects, todos, categories] = await Promise.all([
         ipc.listProjects(),
-        ipc.listCaptures(50),
-        ipc.listCaptureCategories(),
+        ipc.listTodos(200, true),
+        ipc.listTodoCategories(),
       ]);
     } catch (reason) {
-      onError(reason, "Could not load the capture inbox.");
+      onError(reason, "Could not load the todo list.");
     }
   });
 
+  async function reload() {
+    todos = await ipc.listTodos(200, true);
+    onChanged();
+  }
+
   async function save() {
     try {
-      await ipc.createCapture({
-        captureType,
+      await ipc.createTodo({
+        todoType: "todo",
         content,
         sourceApp: null,
         projectId: projectId || null,
@@ -64,20 +58,29 @@
       });
       content = "";
       tags = "";
-      captures = await ipc.listCaptures(50);
-      onNotice("Captured without breaking your flow.");
+      await reload();
+      onNotice("Todo added.");
       contentEl?.focus();
     } catch (reason) {
-      onError(reason, "Could not save capture.");
+      onError(reason, "Could not add todo.");
+    }
+  }
+
+  async function toggle(todo: Todo) {
+    try {
+      await ipc.setTodoCompleted(todo.id, !todo.completedAt);
+      await reload();
+    } catch (reason) {
+      onError(reason, "Could not update todo.");
     }
   }
 
   async function remove(id: number) {
     try {
-      await ipc.deleteCapture(id);
-      captures = await ipc.listCaptures(50);
+      await ipc.deleteTodo(id);
+      await reload();
     } catch (reason) {
-      onError(reason, "Could not delete capture.");
+      onError(reason, "Could not delete todo.");
     }
   }
 
@@ -89,7 +92,6 @@
         description: "",
         color: newProjectColor,
         rootPath: newProjectPath || null,
-        workflowId: null,
       });
       projects = await ipc.listProjects();
       projectId = project.id;
@@ -104,8 +106,8 @@
 
   async function createCategory() {
     try {
-      const category = await ipc.createCaptureCategory(newCategoryName, newCategoryColor);
-      categories = await ipc.listCaptureCategories();
+      const category = await ipc.createTodoCategory(newCategoryName, newCategoryColor);
+      categories = await ipc.listTodoCategories();
       categoryId = category.id;
       newCategoryName = "";
       showCategoryCreator = false;
@@ -116,33 +118,29 @@
   }
 </script>
 
-<div class="panel capture-panel">
+<div class="panel todo-panel">
   <div class="panel-title">
-    <div><p class="eyebrow">INBOX</p><h1>Capture without switching context</h1></div>
-    <span class="panel-icon" aria-hidden="true">+</span>
+    <div><p class="eyebrow">TASKS</p><h1>Todo list</h1><p>Capture the next move, then finish it.</p></div>
+    <span class="panel-icon" aria-hidden="true">✓</span>
   </div>
 
   <textarea
-    class="capture-input"
+    class="todo-input"
     bind:this={contentEl}
     bind:value={content}
-    aria-label="What you want to capture"
-    placeholder="An idea, link, note, or next move…"
+    aria-label="New todo"
+    placeholder="What needs to get done?"
+    onkeydown={(event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") save();
+    }}
   ></textarea>
 
   <div class="category-picker">
-    <span class="field-label" id="capture-project-label">Project</span>
-    <div class="category-chips" role="group" aria-labelledby="capture-project-label">
+    <span class="field-label" id="todo-project-label">Project</span>
+    <div class="category-chips" role="group" aria-labelledby="todo-project-label">
       <button class:active={projectId === ""} type="button" aria-pressed={projectId === ""} onclick={() => projectId = ""}>No project</button>
       {#each projects as project}
-        <button
-          class:active={projectId === project.id}
-          class="category-chip"
-          style={`--category-color: ${project.color}`}
-          type="button"
-          aria-pressed={projectId === project.id}
-          onclick={() => projectId = project.id}
-        ><i aria-hidden="true"></i>{project.name}</button>
+        <button class:active={projectId === project.id} class="category-chip" style={`--category-color:${project.color}`} type="button" aria-pressed={projectId === project.id} onclick={() => projectId = project.id}><i aria-hidden="true"></i>{project.name}</button>
       {/each}
       <button class="new-category" type="button" aria-expanded={showProjectCreator} onclick={() => showProjectCreator = !showProjectCreator}>+ New project</button>
     </div>
@@ -157,18 +155,11 @@
   </div>
 
   <div class="category-picker">
-    <span class="field-label" id="capture-category-label">Category</span>
-    <div class="category-chips" role="group" aria-labelledby="capture-category-label">
+    <span class="field-label" id="todo-category-label">Category</span>
+    <div class="category-chips" role="group" aria-labelledby="todo-category-label">
       <button class:active={categoryId === ""} type="button" aria-pressed={categoryId === ""} onclick={() => categoryId = ""}>Uncategorized</button>
       {#each categories as category}
-        <button
-          class:active={categoryId === category.id}
-          class="category-chip"
-          style={`--category-color: ${category.color}`}
-          type="button"
-          aria-pressed={categoryId === category.id}
-          onclick={() => categoryId = category.id}
-        ><i aria-hidden="true"></i>{category.name}</button>
+        <button class:active={categoryId === category.id} class="category-chip" style={`--category-color:${category.color}`} type="button" aria-pressed={categoryId === category.id} onclick={() => categoryId = category.id}><i aria-hidden="true"></i>{category.name}</button>
       {/each}
       <button class="new-category" type="button" aria-expanded={showCategoryCreator} onclick={() => showCategoryCreator = !showCategoryCreator}>+ New category</button>
     </div>
@@ -181,29 +172,27 @@
     {/if}
   </div>
 
-  <div class="form-row capture-fields">
-    <select bind:value={captureType} aria-label="Capture type">
-      <option value="text">Text</option>
-      <option value="link">Link</option>
-      <option value="file">File reference</option>
-    </select>
+  <div class="form-row todo-fields">
     <input bind:value={tags} placeholder="tags, comma separated" aria-label="Tags" />
-    <button class="primary" type="button" disabled={!content.trim()} onclick={save}>Save capture</button>
+    <button class="primary" type="button" disabled={!content.trim()} onclick={save}>Add todo</button>
   </div>
 
-  <h2>Recent captures</h2>
-  <div class="stack">
-    {#each captures.slice(0, 8) as capture}
-      <article class="capture-card">
-        <div class="capture-meta">
-          {#if capture.projectName}<span style={`--meta-color: ${capture.projectColor ?? "#78b9e8"}`}>{capture.projectName}</span>{/if}
-          <span style={`--meta-color: ${capture.categoryColor ?? "#78b9e8"}`}>{capture.categoryName ?? capture.captureType}</span>
+  <div class="todo-heading"><h2>Tasks</h2><small>{todos.filter((todo) => !todo.completedAt).length} open · {todos.filter((todo) => todo.completedAt).length} done</small></div>
+  <div class="todo-stack">
+    {#each todos as todo (todo.id)}
+      <article class:completed={Boolean(todo.completedAt)} class="todo-card">
+        <button class="todo-check" type="button" aria-label={todo.completedAt ? "Mark todo incomplete" : "Complete todo"} aria-pressed={Boolean(todo.completedAt)} onclick={() => toggle(todo)}>{todo.completedAt ? "✓" : ""}</button>
+        <div class="todo-copy">
+          <p>{todo.content}</p>
+          <div class="todo-meta">
+            {#if todo.projectName}<span style={`--meta-color:${todo.projectColor ?? "#78b9e8"}`}>{todo.projectName}</span>{/if}
+            {#if todo.categoryName}<span style={`--meta-color:${todo.categoryColor ?? "#78b9e8"}`}>{todo.categoryName}</span>{/if}
+          </div>
         </div>
-        <p>{capture.content}</p>
-        <button type="button" class="icon-button" aria-label="Delete capture" onclick={() => remove(capture.id)}><span aria-hidden="true">×</span></button>
+        <button type="button" class="icon-button" aria-label="Delete todo" onclick={() => remove(todo.id)}><span aria-hidden="true">×</span></button>
       </article>
     {:else}
-      <p class="empty">Your capture inbox is clear.</p>
+      <p class="empty">Nothing pending. Enjoy the clear runway.</p>
     {/each}
   </div>
 </div>

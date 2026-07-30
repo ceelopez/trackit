@@ -206,8 +206,6 @@ pub struct ReconcileReport {
     pub routines: u64,
     pub phases: u64,
     pub sessions: u64,
-    pub workflow_runs: u64,
-    pub workflow_steps: u64,
 }
 
 impl ReconcileReport {
@@ -262,33 +260,11 @@ pub async fn reconcile_orphans(pool: &SqlitePool) -> Result<ReconcileReport, Str
     .map_err(|e| e.to_string())?
     .rows_affected();
 
-    let workflow_steps = sqlx::query(
-        "UPDATE workflow_step_runs SET status = 'interrupted', \
-         ended_at = COALESCE(ended_at, started_at) WHERE status = 'running'",
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
-
-    let workflow_runs = sqlx::query(
-        "UPDATE workflow_runs SET status = 'interrupted', \
-         ended_at = COALESCE(ended_at, started_at), \
-         error = COALESCE(error, 'Trackit exited while this run was in progress') \
-         WHERE status = 'running'",
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected();
-
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(ReconcileReport {
         routines,
         phases,
         sessions,
-        workflow_runs,
-        workflow_steps,
     })
 }
 
@@ -584,46 +560,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn reconciles_workflow_runs_and_steps_left_running() {
-        tauri::async_runtime::block_on(async {
-            let pool = test_pool().await;
-            let started = Utc::now().to_rfc3339();
-            let run: (i64,) = sqlx::query_as(
-                "INSERT INTO workflow_runs (workflow_id,workflow_name,trigger_kind,status,started_at) \
-                 VALUES ('wf','Test','launcher','running',?1) RETURNING id",
-            )
-            .bind(&started)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            sqlx::query(
-                "INSERT INTO workflow_step_runs (run_id,node_id,label,action_kind,status,started_at) \
-                 VALUES (?1,'n1','Step','shell','running',?2)",
-            )
-            .bind(run.0)
-            .bind(&started)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-            let report = reconcile_orphans(&pool).await.unwrap();
-            assert_eq!(report.workflow_runs, 1);
-            assert_eq!(report.workflow_steps, 1);
-
-            let row: (String, Option<String>, Option<String>) =
-                sqlx::query_as("SELECT status, ended_at, error FROM workflow_runs WHERE id = ?1")
-                    .bind(run.0)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(row.0, "interrupted");
-            assert!(row.1.is_some());
-            assert!(row.2.is_some(), "the user should learn why the run stopped");
-            pool.close().await;
-        });
-    }
-
     /// The metric this whole redesign protects: an interrupted routine must
     /// contribute only its credited awake seconds to the dashboard.
     #[test]
@@ -660,7 +596,74 @@ mod tests {
     }
 
     #[test]
-    fn migrations_create_command_platform_without_losing_legacy_tables() {
+    fn capture_to_todo_migration_preserves_existing_ideas() {
+        tauri::async_runtime::block_on(async {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(":memory:")
+                        .create_if_missing(true),
+                )
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE capture_categories (
+                   id TEXT PRIMARY KEY,name TEXT NOT NULL,color TEXT NOT NULL,
+                   created_at TEXT NOT NULL,updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE captures (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,capture_type TEXT NOT NULL,
+                   content TEXT NOT NULL,source_app TEXT,project_id TEXT,category_id TEXT,
+                   tags TEXT NOT NULL DEFAULT '[]',created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX idx_captures_created_at ON captures(created_at DESC);
+                 CREATE INDEX idx_captures_category_id ON captures(category_id);
+                 CREATE TABLE launcher_commands (
+                   id TEXT PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL,
+                   keywords TEXT NOT NULL,category TEXT NOT NULL,icon TEXT NOT NULL,
+                   action_ref TEXT NOT NULL,updated_at TEXT
+                 );
+                 INSERT INTO capture_categories VALUES
+                   ('ideas','Ideas','#78b9e8','now','now');
+                 INSERT INTO captures
+                   (capture_type,content,category_id,tags,created_at)
+                   VALUES ('text','Keep this idea','ideas','[]','now');
+                 INSERT INTO launcher_commands VALUES
+                   ('system.capture','Quick capture','','[]','Create','+','capture','now');
+                 INSERT INTO launcher_commands VALUES
+                   ('system.dashboard','Creative review','','[]','Insights','D','dashboard','now');",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            sqlx::raw_sql(include_str!(
+                "../migrations/20260730000008_convert_captures_to_todos.sql"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let todo: (String, String, Option<String>) =
+                sqlx::query_as("SELECT content,todo_type,completed_at FROM todos")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(todo.0, "Keep this idea");
+            assert_eq!(todo.1, "text");
+            assert!(todo.2.is_none());
+            let category: (String,) = sqlx::query_as("SELECT name FROM todo_categories")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(category.0, "Ideas");
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn migrations_remove_workflows_without_losing_core_data_tables() {
         let path =
             std::env::temp_dir().join(format!("trackit-migration-{}.db", uuid::Uuid::new_v4()));
         tauri::async_runtime::block_on(async {
@@ -675,14 +678,59 @@ mod tests {
                 .unwrap();
             sqlx::migrate!().run(&pool).await.unwrap();
             let tables: Vec<(String,)> = sqlx::query_as(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sessions','routines','launcher_commands','workflows','workflow_triggers','captures','capture_categories') ORDER BY name"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sessions','routines','launcher_commands','workflows','workflow_triggers','todos','todo_categories') ORDER BY name"
             ).fetch_all(&pool).await.unwrap();
-            assert_eq!(tables.len(), 7);
-            let categories: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM capture_categories")
+            assert_eq!(tables.len(), 5);
+            let removed: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name IN ('workflows','workflow_runs','workflow_step_runs', \
+                 'workflow_triggers','workflow_grants','extensions','extension_permissions')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(removed.0, 0);
+            let categories: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM todo_categories")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
             assert!(categories.0 >= 3);
+            let completed_column: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM pragma_table_info('todos') WHERE name='completed_at'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(completed_column.0, 1);
+            let todo_command: (String, String) = sqlx::query_as(
+                "SELECT title,action_ref FROM launcher_commands WHERE id='system.todos'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(todo_command, ("Todo list".into(), "todos".into()));
+            let dashboard_command: (String,) =
+                sqlx::query_as("SELECT title FROM launcher_commands WHERE id='system.dashboard'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(dashboard_command.0, "Dashboard");
+            let stopwatch_command: (String, String, String) = sqlx::query_as(
+                "SELECT title,action_ref,category FROM launcher_commands WHERE id='builtin.stopwatch'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                stopwatch_command,
+                ("Stopwatch".into(), "stopwatch".into(), "Tools".into())
+            );
+            let timer_category: (String,) =
+                sqlx::query_as("SELECT category FROM launcher_commands WHERE id='builtin.timer'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(timer_category.0, "Tools");
             let builtins: (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM launcher_commands WHERE source_kind='builtin'",
             )

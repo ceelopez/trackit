@@ -4,9 +4,7 @@ version = "0.1.0"
 description = "System-wide hotkey overlay for launching activities, starting with a Pomodoro timer."
 authors = ["Trackit"]
 edition = "2021"
-# `workflow::truncate` uses `str::floor_char_boundary`, stable since 1.91.
-# Without this declared, an older toolchain fails with a confusing error rather
-# than "package requires rustc 1.91".
+# Keep development and release builds on one tested compiler baseline.
 rust-version = "1.91"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -31,19 +29,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # Local session history store. Owned directly (rather than via tauri-plugin-sql)
 # so the Rust backend can run inserts/updates with last-insert-rowid support.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "macros", "migrate"] }
-arboard = "3.6"
-keyring = "4.1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
-rquickjs = "0.12"
 uuid = { version = "1.24", features = ["v4"] }
-wait-timeout = "0.2"
-zip = { version = "7.2", default-features = false, features = ["deflate"] }
-tungstenite = "0.30"
-sha2 = "0.10"
-base64 = "0.22"
-walkdir = "2"
-url = "2"
-tauri-plugin-dialog = "2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
