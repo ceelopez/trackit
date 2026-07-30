@@ -5,20 +5,25 @@
 //! duration and is updated every tick by `timer.rs`.
 
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WebviewWindow,
+    AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewWindow,
 };
 
 /// Stable id for our single tray icon, so we can find and update it later.
 pub const TRAY_ID: &str = "trackit-tray";
 
+/// Margin from the screen edge when positioning the timer widget.
+const WIDGET_MARGIN: i32 = 24;
+
 /// Builds the tray icon and its menu. Call once during app setup.
 pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Toggle Overlay", true, None::<&str>)?;
-    let cancel = MenuItem::with_id(app, "cancel", "Cancel Timer", true, None::<&str>)?;
+    let show_timer = MenuItem::with_id(app, "show-timer", "Show Timer", true, None::<&str>)?;
+    let cancel = MenuItem::with_id(app, "cancel", "End Routine", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Trackit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&toggle, &cancel, &quit])?;
+    let menu = Menu::with_items(app, &[&toggle, &show_timer, &sep, &cancel, &quit])?;
 
     let _tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(app.default_window_icon().cloned().expect("missing icon"))
@@ -35,8 +40,9 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id().as_ref() {
         "toggle" => toggle_overlay(app),
+        "show-timer" => show_timer_window(app),
         "cancel" => {
-            crate::timer::cancel_timer(app);
+            crate::timer::cancel_routine(app);
         }
         "quit" => {
             app.exit(0);
@@ -86,6 +92,54 @@ pub fn set_tray_tooltip(app: &AppHandle, text: &str) {
     }
 }
 
+// --- timer widget window -------------------------------------------------
+
+/// Shows the small timer widget, positioning it at the bottom-right of the
+/// monitor it's on. Called when a Pomodoro starts and from the tray menu.
+pub fn show_timer_window(app: &AppHandle) {
+    if let Some(window) = timer_window(app) {
+        let _ = position_bottom_right(&window);
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Hides the timer widget without stopping the countdown (the × button).
+pub fn hide_timer_window(app: &AppHandle) {
+    if let Some(window) = timer_window(app) {
+        let _ = window.hide();
+    }
+}
+
+/// Moves the window to the bottom-right corner of its current monitor, leaving
+/// a margin from the screen edge. Uses physical pixels so it's DPI-correct.
+fn position_bottom_right(window: &WebviewWindow) -> tauri::Result<()> {
+    let monitor = window
+        .current_monitor()?
+        .ok_or_else(|| tauri::Error::from(std::io::Error::other("no monitor")))?;
+    let monitor_size = monitor.size();
+    let monitor_pos = monitor.position();
+
+    // outer_size() returns physical pixels. Fall back to converting the 244×88
+    // logical config size if the OS hasn't realized them yet.
+    let (win_w, win_h) = match window.outer_size() {
+        Ok(s) => (s.width as i32, s.height as i32),
+        Err(_) => {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let LogicalSize { width, height } = LogicalSize::new(244.0, 88.0);
+            ((width * scale) as i32, (height * scale) as i32)
+        }
+    };
+
+    let x = monitor_pos.x + monitor_size.width as i32 - win_w - WIDGET_MARGIN;
+    let y = monitor_pos.y + monitor_size.height as i32 - win_h - WIDGET_MARGIN;
+    window.set_position(PhysicalPosition::new(x, y))
+}
+
 fn overlay_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("overlay")
+}
+
+fn timer_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("timer")
 }

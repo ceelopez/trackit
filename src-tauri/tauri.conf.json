@@ -25,6 +25,20 @@
         "visible": false,
         "center": true,
         "shadow": false
+      },
+      {
+        "label": "timer",
+        "url": "index.html?view=timer",
+        "title": "Trackit Timer",
+        "width": 244,
+        "height": 88,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "shadow": false
       }
     ],
     "security": {

@@ -8,6 +8,20 @@ use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use tauri::{AppHandle, Manager};
 
+#[derive(Clone)]
+pub struct NewPhase<'a> {
+    pub phase_type: &'a str,
+    pub duration_sec: i64,
+}
+
+#[derive(Clone)]
+pub struct RoutinePhaseRow {
+    pub id: i64,
+    pub phase_index: i64,
+    pub phase_type: String,
+    pub planned_duration_sec: i64,
+}
+
 /// A `?Send + Sync` handle to the SQLite pool, shared across the app.
 #[derive(Clone)]
 pub struct Db(pub SqlitePool);
@@ -58,42 +72,80 @@ pub async fn connect(app: &AppHandle) -> Result<Db, String> {
     Ok(Db(pool))
 }
 
-/// Inserts a freshly-started session and returns its row id.
-pub async fn insert_session(
+/// Creates a routine and all of its phases before the background engine starts.
+pub async fn insert_routine(
     pool: &SqlitePool,
-    session_type: &str,
-    duration_min: i64,
-) -> Result<i64, String> {
-    let start = Utc::now().to_rfc3339();
-    let row: (i64,) = sqlx::query_as(
-        "INSERT INTO sessions (session_type, duration_min, start_time, status) \
-         VALUES (?1, ?2, ?3, ?4) RETURNING id",
+    routine_type: &str,
+    phases: &[NewPhase<'_>],
+) -> Result<(i64, Vec<RoutinePhaseRow>), String> {
+    let total: i64 = phases.iter().map(|phase| phase.duration_sec).sum();
+    let now = Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let routine: (i64,) = sqlx::query_as(
+        "INSERT INTO routines (routine_type, planned_duration_sec, start_time, status) \
+         VALUES (?1, ?2, ?3, 'running') RETURNING id",
     )
-    .bind(session_type)
-    .bind(duration_min)
-    .bind(start)
-    .bind("running")
-    .fetch_one(pool)
+    .bind(routine_type)
+    .bind(total)
+    .bind(&now)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(row.0)
+
+    let mut rows = Vec::with_capacity(phases.len());
+    for (index, phase) in phases.iter().enumerate() {
+        let row: (i64,) = sqlx::query_as(
+            "INSERT INTO routine_phases (routine_id, phase_index, phase_type, planned_duration_sec, status) \
+             VALUES (?1, ?2, ?3, ?4, 'pending') RETURNING id",
+        )
+        .bind(routine.0)
+        .bind(index as i64)
+        .bind(phase.phase_type)
+        .bind(phase.duration_sec)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        rows.push(RoutinePhaseRow {
+            id: row.0,
+            phase_index: index as i64,
+            phase_type: phase.phase_type.to_owned(),
+            planned_duration_sec: phase.duration_sec,
+        });
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok((routine.0, rows))
 }
 
-/// Marks a session completed (timer ran to zero).
-pub async fn complete_session(pool: &SqlitePool, id: i64) -> Result<(), String> {
-    set_terminal_status(pool, id, "completed").await
+pub async fn start_routine_phase(pool: &SqlitePool, id: i64) -> Result<(), String> {
+    sqlx::query("UPDATE routine_phases SET status = 'running', start_time = ?1 WHERE id = ?2")
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-/// Marks a session cancelled (user stopped it early).
-pub async fn cancel_session(pool: &SqlitePool, id: i64) -> Result<(), String> {
-    set_terminal_status(pool, id, "cancelled").await
-}
-
-async fn set_terminal_status(pool: &SqlitePool, id: i64, status: &str) -> Result<(), String> {
+pub async fn finish_routine_phase(pool: &SqlitePool, id: i64, status: &str) -> Result<(), String> {
     let end = Utc::now().to_rfc3339();
-    sqlx::query("UPDATE sessions SET status = ?1, end_time = ?2 WHERE id = ?3")
+    sqlx::query(
+        "UPDATE routine_phases SET status = ?1, end_time = ?2, \
+         actual_duration_sec = CASE WHEN start_time IS NULL THEN 0 ELSE CAST((julianday(?2) - julianday(start_time)) * 86400 AS INTEGER) END \
+         WHERE id = ?3",
+    )
         .bind(status)
         .bind(end)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn finish_routine(pool: &SqlitePool, id: i64, status: &str) -> Result<(), String> {
+    sqlx::query("UPDATE routines SET status = ?1, end_time = ?2 WHERE id = ?3")
+        .bind(status)
+        .bind(Utc::now().to_rfc3339())
         .bind(id)
         .execute(pool)
         .await
