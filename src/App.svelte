@@ -2,14 +2,15 @@
   import { onDestroy, onMount } from "svelte";
   import { ipc, isTauri } from "./lib/ipc";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { open } from "@tauri-apps/plugin-dialog";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
   import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
   import { fuzzyScore, parseJson } from "./lib/platform";
+  import { makeNode } from "./lib/blocks";
+  import CapturePanel from "./panels/CapturePanel.svelte";
+  import WorkflowStudio from "./panels/WorkflowStudio.svelte";
   import type {
-    ActiveContext, AppSettings, Capture, CaptureCategory, CommandInput, CreativeReview, Dashboard,
-    ExtensionRecord, LauncherCommand, Project, Theme, Workflow, WorkflowCapability, WorkflowNode,
-    WorkflowTrigger,
+    ActiveContext, AppSettings, Capture, CommandInput, CreativeReview, Dashboard,
+    ExtensionRecord, LauncherCommand, Project, Theme, Workflow,
   } from "./lib/types";
 
   /** Which full-screen panel the overlay is showing, if any. Pure UI, not an IPC payload. */
@@ -18,62 +19,6 @@
 
   const PANELS: readonly Panel[] = ["dashboard", "settings", "capture", "workflows", "projects", "extensions"];
   const isPanel = (value: string): value is Panel => (PANELS as readonly string[]).includes(value);
-
-  // Mirrors `workflow::required_capability` in src-tauri/src/workflow.rs. The
-  // backend is authoritative — this only drives what the grant UI offers.
-  const CAPABILITY_BY_KIND: Record<string, WorkflowCapability> = { process: "process", shell: "shell", http: "network", ai: "network" };
-  const CAPABILITY_COPY: Record<WorkflowCapability, string> = {
-    process: "Launch programs on your computer",
-    shell: "Run shell scripts with your full account access",
-    network: "Send and receive data over the network",
-  };
-
-  const blocks = [
-    { kind: "open", label: "Open app, file, or URL", icon: "↗", config: { target: "" } },
-    { kind: "process", label: "Run executable", icon: "›_", config: { executable: "", args: [], cwd: "", timeoutMs: 30000 } },
-    { kind: "shell", label: "Run shell script", icon: "$", config: { script: "", cwd: "", timeoutMs: 30000 } },
-    { kind: "clipboard.read", label: "Read clipboard", icon: "C", config: {} },
-    { kind: "clipboard.write", label: "Write clipboard", icon: "C", config: { text: "${last}" } },
-    { kind: "notification", label: "Show notification", icon: "N", config: { title: "Trackit", body: "${last}" } },
-    { kind: "capture", label: "Save to capture inbox", icon: "+", config: { captureType: "text", content: "${last}" } },
-    { kind: "delay", label: "Wait", icon: "…", config: { milliseconds: 1000 } },
-    { kind: "http", label: "HTTP request / webhook", icon: "H", config: { url: "https://", method: "GET", headers: {} } },
-    { kind: "javascript", label: "Transform with JavaScript", icon: "JS", config: { code: "return trackitInput.last;" } },
-    { kind: "condition", label: "Condition", icon: "?", config: { left: "${last}", right: "", then: [], else: [] } },
-    { kind: "parallel", label: "Parallel group", icon: "∥", config: { nodes: [] } },
-    { kind: "workflow", label: "Run another workflow", icon: "W", config: { workflowId: "" } },
-    { kind: "obs", label: "Control OBS", icon: "O", config: { url: "ws://127.0.0.1:4455", requestType: "StartRecord", requestData: {} } },
-    { kind: "ai", label: "AI transformation", icon: "AI", config: { endpoint: "http://localhost:11434/api/generate", model: "", prompt: "${last}" } },
-  ];
-  const starterRecipes = [
-    {
-      name: "YouTube edit mode", description: "Open a project folder, editing app, references, and begin a focused session.", icon: "Y",
-      nodes: [
-        makeNode("open", "Open project folder", { target: "Choose your project folder" }),
-        makeNode("open", "Open editing app", { target: "Choose your editing app" }),
-        makeNode("open", "Open references", { target: "https://studio.youtube.com" }),
-        makeNode("notification", "Ready to create", { title: "YouTube edit mode", body: "Your creative setup is ready." }),
-      ],
-    },
-    {
-      name: "Developer workspace", description: "Open a repository and start its development command.", icon: "D",
-      nodes: [
-        makeNode("open", "Open repository", { target: "Choose your repository folder" }),
-        makeNode("process", "Start development server", { executable: "pnpm", args: ["dev"], cwd: "Choose your repository folder", timeoutMs: 30000 }),
-      ],
-    },
-    {
-      name: "Capture clipboard", description: "Turn whatever is on the clipboard into a timestamped creative capture.", icon: "+",
-      nodes: [makeNode("clipboard.read", "Read clipboard", {}), makeNode("capture", "Save idea", { captureType: "text", content: "${last}" })],
-    },
-    {
-      name: "OBS recording", description: "Start recording in OBS and confirm that the session is live.", icon: "O",
-      nodes: [
-        makeNode("obs", "Start OBS recording", { url: "ws://127.0.0.1:4455", requestType: "StartRecord", requestData: {} }),
-        makeNode("notification", "Recording started", { title: "Trackit", body: "OBS recording started." }),
-      ],
-    },
-  ];
 
   let query = $state("");
   let commands = $state<LauncherCommand[]>([]);
@@ -85,48 +30,19 @@
   let error = $state("");
   let notice = $state("");
   let searchEl = $state<HTMLInputElement>();
+  let pickerEl = $state<HTMLDivElement>();
   let settings = $state<AppSettings>({ dailyGoalMin: 60, favoriteThreshold: 3 });
   let dashboard = $state<Dashboard | null>(null);
   let review = $state<CreativeReview | null>(null);
   let workflows = $state<Workflow[]>([]);
   let projects = $state<Project[]>([]);
   let captures = $state<Capture[]>([]);
-  let captureCategories = $state<CaptureCategory[]>([]);
   let themes = $state<Theme[]>([]);
   let extensions = $state<ExtensionRecord[]>([]);
   let activeTheme = $state<Theme | null>(null);
-  let captureText = $state("");
-  let captureType = $state("text");
-  let captureProject = $state("");
-  let captureCategory = $state("");
-  let captureTags = $state("");
-  let showProjectCreator = $state(false);
-  let newCaptureProjectName = $state("");
-  let newCaptureProjectPath = $state("");
-  let newCaptureProjectColor = $state("#78b9e8");
-  let showCategoryCreator = $state(false);
-  let newCategoryName = $state("");
-  let newCategoryColor = $state("#78b9e8");
   let projectName = $state("");
   let projectPath = $state("");
   let projectWorkflow = $state("");
-  let editingId = $state<string | null>(null);
-  let workflowName = $state("");
-  let workflowDescription = $state("");
-  let workflowIcon = $state("W");
-  let workflowKeywords = $state("");
-  let workflowShortcut = $state("");
-  let workflowContexts = $state("");
-  let workflowNodes = $state<WorkflowNode[]>([]);
-  let workflowTriggers = $state<WorkflowTrigger[]>([]);
-  /** Capabilities the user has granted the workflow being edited. */
-  let workflowGrants = $state<WorkflowCapability[]>([]);
-  /** What the edited workflow's blocks would need in order to run. */
-  let requestedCapabilities = $derived([...new Set(workflowNodes.map((node) => CAPABILITY_BY_KIND[node.kind]).filter((cap): cap is WorkflowCapability => Boolean(cap)))]);
-  let triggerKind = $state("schedule");
-  let triggerValue = $state("300");
-  let addBlockOpen = $state(false);
-  let transferJson = $state("");
   let manifestJson = $state("");
   let extensionPath = $state("");
   let developerMode = $state(false);
@@ -152,6 +68,13 @@
     const values = picker === "relax" ? [5, 10, 15, 30] : [5, 10, 15, 20];
     return values.map((value) => ({ value, primary: `${value} minutes`, secondary: "Start routine" }));
   });
+  /** How many rows the arrow keys can move through in whichever list is showing. */
+  let activeListLength = $derived(picker ? pickerOptions.length : filtered.length);
+  // Both lists shrink as you type or switch views, so the highlight has to be
+  // pulled back into range or Enter fires on a row that is no longer there.
+  $effect(() => {
+    if (selectedIndex > activeListLength - 1) selectedIndex = Math.max(0, activeListLength - 1);
+  });
 
   onMount(async () => {
     initTimerStore();
@@ -175,9 +98,6 @@
     unlistenShortcut?.();
   });
 
-  function makeNode(kind: string, label: string, config: Record<string, unknown>): WorkflowNode {
-    return { id: crypto.randomUUID(), kind, label, config, enabled: true, continueOnError: false };
-  }
   function commandAvailable(command: LauncherCommand, context: ActiveContext) {
     const rules = parseJson<Array<{ apps?: string[] }>>(command.contextRule ?? "[]", []);
     if (!rules.length || !context.app) return true;
@@ -191,7 +111,7 @@
         ipc.getActiveContext(),
       ]);
       selectedIndex = 0;
-      window.setTimeout(() => searchEl?.focus(), 0);
+      focusSearch();
     } catch (reason) {
       if (!("__TAURI_INTERNALS__" in window)) {
         commands = [
@@ -205,20 +125,40 @@
       } else error = message(reason, "Could not load commands.");
     }
   }
+  /**
+   * Returns focus to the search field and selects any leftover query.
+   *
+   * Deferred a tick because the input may not be mounted yet when a panel is
+   * closing. Selecting rather than only focusing means the next keystroke
+   * replaces a stale query instead of appending to it.
+   */
+  function focusSearch() {
+    window.setTimeout(() => {
+      searchEl?.focus();
+      searchEl?.select();
+    }, 0);
+  }
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
-      if (addBlockOpen) addBlockOpen = false;
-      else if (pendingCommand) pendingCommand = null;
+      if (pendingCommand) pendingCommand = null;
       else if (picker) picker = null;
       else if (panel) closePanel();
       else hide();
       return;
     }
-    if (panel || picker) return;
-    if (event.key === "ArrowDown") { event.preventDefault(); selectedIndex = Math.min(filtered.length - 1, selectedIndex + 1); }
+    // A panel owns its own inputs, but the duration picker is a list like the
+    // launcher and navigates the same way — it renders a "↵" hint on every row.
+    if (panel) return;
+    if (event.key === "ArrowDown") { event.preventDefault(); selectedIndex = Math.min(activeListLength - 1, selectedIndex + 1); }
     if (event.key === "ArrowUp") { event.preventDefault(); selectedIndex = Math.max(0, selectedIndex - 1); }
-    if (event.key === "Enter" && filtered[selectedIndex]) { event.preventDefault(); void runCommand(filtered[selectedIndex]); }
+    if (event.key === "Enter") {
+      const chosen = picker ? pickerOptions[selectedIndex] : filtered[selectedIndex];
+      if (!chosen) return;
+      event.preventDefault();
+      if (picker) void beginRoutine((chosen as RoutineOption).value);
+      else void runCommand(chosen as LauncherCommand);
+    }
   }
   async function runCommand(command: LauncherCommand, input: Record<string, unknown> | null = null, skipPrompt = false) {
     error = "";
@@ -249,6 +189,8 @@
       if (command.actionRef === "learning") { await ipc.startLearning(); await hide(); return; }
       picker = command.actionRef;
       selectedIndex = 0;
+      // Move focus onto the duration list so its highlighted option is announced.
+      window.setTimeout(() => pickerEl?.focus(), 0);
     } catch (reason) { error = message(reason, "Could not run command."); }
   }
   async function submitCommandInputs() {
@@ -274,9 +216,8 @@
         ipc.getDashboard(), ipc.creativeReview(), ipc.listCaptures(8),
       ]);
     }
-    if (next === "workflows") await loadWorkflows();
+    // CapturePanel and WorkflowStudio load their own data on mount.
     if (next === "projects") { await Promise.all([loadProjects(), loadWorkflows()]); }
-    if (next === "capture") { await Promise.all([loadProjects(), loadCaptures(), loadCaptureCategories()]); window.setTimeout(() => document.querySelector<HTMLTextAreaElement>(".capture-input")?.focus(), 0); }
     if (next === "settings") {
       [settings, themes, activeTheme, extensions, launcherShortcut] = await Promise.all([
         ipc.getSettings(), ipc.listThemes(), ipc.getActiveTheme(), ipc.listExtensions(), ipc.getLauncherShortcut(),
@@ -285,171 +226,18 @@
     if (next === "extensions") extensions = await ipc.listExtensions();
   }
   function closePanel() {
-    panel = null; editingId = null; addBlockOpen = false; error = ""; notice = ""; void refreshLauncher();
+    panel = null; error = ""; notice = "";
+    // Restore focus directly rather than relying on refreshLauncher's own call,
+    // which only lands if that invoke resolves.
+    focusSearch();
+    void refreshLauncher();
   }
   async function loadWorkflows() { workflows = await ipc.listWorkflows(); }
   async function loadProjects() { projects = await ipc.listProjects(); }
-  async function loadCaptures() { captures = await ipc.listCaptures(50); }
-  async function loadCaptureCategories() { captureCategories = await ipc.listCaptureCategories(); }
-  function newWorkflow() {
-    editingId = ""; workflowName = ""; workflowDescription = ""; workflowIcon = "W"; workflowKeywords = ""; workflowShortcut = ""; workflowContexts = ""; workflowNodes = []; workflowTriggers = []; transferJson = ""; workflowGrants = [];
-  }
-  async function editWorkflow(workflow: Workflow) {
-    const definition = parseJson<{ version: number; nodes: WorkflowNode[] }>(workflow.definition, { version: 1, nodes: [] });
-    editingId = workflow.id; workflowName = workflow.name; workflowDescription = workflow.description; workflowIcon = workflow.icon;
-    workflowKeywords = parseJson<string[]>(workflow.keywords, []).join(", "); workflowNodes = definition.nodes; workflowShortcut = "";
-    const command = commands.find((item) => item.id === `workflow.${workflow.id}`);
-    workflowContexts = parseJson<Array<{ apps?: string[] }>>(command?.contextRule ?? "[]", [])[0]?.apps?.join(", ") ?? "";
-    [workflowTriggers, workflowGrants] = await Promise.all([
-      ipc.listWorkflowTriggers(workflow.id),
-      ipc.listWorkflowGrants(workflow.id),
-    ]);
-  }
-  /** Grants are authorization, so this is only ever driven by a direct click. */
-  async function toggleGrant(capability: WorkflowCapability) {
-    if (!editingId) { error = "Save the workflow before granting it capabilities."; return; }
-    const next = workflowGrants.includes(capability)
-      ? workflowGrants.filter((held) => held !== capability)
-      : [...workflowGrants, capability];
-    try {
-      workflowGrants = await ipc.setWorkflowGrants(editingId, next);
-      notice = next.includes(capability) ? `Granted: ${CAPABILITY_COPY[capability] ?? capability}.` : "Capability revoked.";
-    } catch (reason) { error = message(reason, "Could not change capabilities."); }
-  }
-  function addBlock(template: typeof blocks[number]) {
-    workflowNodes = [...workflowNodes, makeNode(template.kind, template.label, structuredClone(template.config))];
-    addBlockOpen = false;
-  }
-  function moveNode(index: number, direction: -1 | 1) {
-    const target = index + direction;
-    if (target < 0 || target >= workflowNodes.length) return;
-    const next = [...workflowNodes];
-    [next[index], next[target]] = [next[target], next[index]];
-    workflowNodes = next;
-  }
-  function removeNode(index: number) { workflowNodes = workflowNodes.filter((_, current) => current !== index); }
-  function updateNodeLabel(index: number, value: string) {
-    workflowNodes = workflowNodes.map((node, current) => current === index ? { ...node, label: value } : node);
-  }
-  function updateNodeConfig(index: number, value: string) {
-    try {
-      const config = JSON.parse(value);
-      workflowNodes = workflowNodes.map((node, current) => current === index ? { ...node, config } : node);
-      error = "";
-    } catch { error = "Block configuration must be valid JSON."; }
-  }
-  async function selectNodePath(index: number, field: "target" | "executable" | "cwd", directory: boolean) {
-    try {
-      const current = workflowNodes[index]?.config[field];
-      const selected = await open({
-        title: directory ? "Choose a folder" : "Choose an app or file",
-        directory,
-        multiple: false,
-        defaultPath: typeof current === "string" && current ? current : undefined,
-      });
-      if (typeof selected !== "string") return;
-      workflowNodes = workflowNodes.map((node, currentIndex) =>
-        currentIndex === index ? { ...node, config: { ...node.config, [field]: selected } } : node
-      );
-      error = "";
-    } catch (reason) { error = message(reason, "Could not open the system picker."); }
-  }
-  async function saveWorkflow() {
-    if (!workflowName.trim()) { error = "Give the workflow a name."; return; }
-    try {
-      const saved = await ipc.saveWorkflow({
-        id: editingId || null, name: workflowName, description: workflowDescription, icon: workflowIcon || "W",
-        keywords: workflowKeywords.split(",").map((item) => item.trim()).filter(Boolean),
-        definition: { version: 1, nodes: workflowNodes }, enabled: true,
-      });
-      editingId = saved.id;
-      if (workflowShortcut.trim()) await ipc.saveCommandShortcut(`workflow.${saved.id}`, workflowShortcut.trim());
-      await ipc.saveCommandContext(`workflow.${saved.id}`, workflowContexts.split(",").map((app) => app.trim()).filter(Boolean));
-      notice = "Workflow saved and available in the launcher.";
-      await loadWorkflows();
-      await refreshLauncher();
-    } catch (reason) { error = message(reason, "Could not save workflow."); }
-  }
-  async function saveTrigger() {
-    if (!editingId) { error = "Save the workflow before adding an automatic trigger."; return; }
-    const config = triggerKind === "schedule" ? { intervalSeconds: Number(triggerValue) } : triggerKind === "watch" ? { path: triggerValue } : {};
-    try {
-      await ipc.saveWorkflowTrigger({ id: null, workflowId: editingId, triggerKind, config, enabled: true });
-      workflowTriggers = await ipc.listWorkflowTriggers(editingId);
-      notice = "Trigger is active.";
-    } catch (reason) { error = message(reason, "Could not save trigger."); }
-  }
-  async function removeTrigger(id: string) {
-    await ipc.deleteWorkflowTrigger(id);
-    workflowTriggers = workflowTriggers.filter((trigger) => trigger.id !== id);
-  }
-  async function createRecipe(recipe: typeof starterRecipes[number]) {
-    const saved = await ipc.saveWorkflow({
-      id: null, name: recipe.name, description: recipe.description, icon: recipe.icon,
-      keywords: ["starter", "recipe"], definition: { version: 1, nodes: recipe.nodes }, enabled: true,
-    });
-    await loadWorkflows(); editWorkflow(saved); notice = "Starter recipe added. Replace its placeholders, then save.";
-  }
-  async function removeWorkflow(workflow: Workflow) {
-    await ipc.deleteWorkflow(workflow.id); await loadWorkflows(); await refreshLauncher();
-  }
   async function runWorkflow(id: string) {
     try { await ipc.runWorkflow(id, null, "studio"); await hide(); }
     catch (reason) { error = message(reason, "Could not run workflow."); }
   }
-  async function exportWorkflow(id: string) { transferJson = await ipc.exportWorkflow(id); notice = "Portable workflow JSON is ready to copy."; }
-  async function importWorkflow() {
-    try {
-      // An imported workflow always lands with zero capabilities, whatever the
-      // file claims. Open it so the user can review the blocks it wants to run
-      // before deciding to grant anything.
-      const result = await ipc.importWorkflow(transferJson);
-      await loadWorkflows();
-      await editWorkflow(result.workflow);
-      notice = result.requested.length
-        ? `Imported without permissions. It wants to: ${result.dangerous.join("; ")}. Review the blocks, then grant only what you trust.`
-        : "Workflow imported.";
-    } catch (reason) { error = message(reason, "Could not import workflow."); }
-  }
-  async function saveCapture() {
-    try {
-      await ipc.createCapture({
-        captureType, content: captureText, sourceApp: null, projectId: captureProject || null,
-        categoryId: captureCategory || null,
-        tags: captureTags.split(",").map((tag) => tag.trim()).filter(Boolean),
-      });
-      captureText = ""; captureTags = ""; notice = "Captured without breaking your flow."; await loadCaptures();
-    } catch (reason) { error = message(reason, "Could not save capture."); }
-  }
-  async function createCaptureCategory() {
-    try {
-      const category = await ipc.createCaptureCategory(newCategoryName, newCategoryColor);
-      await loadCaptureCategories();
-      captureCategory = category.id;
-      newCategoryName = "";
-      showCategoryCreator = false;
-      notice = `${category.name} created and selected.`;
-    } catch (reason) { error = message(reason, "Could not create category."); }
-  }
-  async function createCaptureProject() {
-    try {
-      const project = await ipc.saveProject({
-        id: null,
-        name: newCaptureProjectName,
-        description: "",
-        color: newCaptureProjectColor,
-        rootPath: newCaptureProjectPath || null,
-        workflowId: null,
-      });
-      await loadProjects();
-      captureProject = project.id;
-      newCaptureProjectName = "";
-      newCaptureProjectPath = "";
-      showProjectCreator = false;
-      notice = `${project.name} created and selected.`;
-    } catch (reason) { error = message(reason, "Could not create project."); }
-  }
-  async function deleteCapture(id: number) { await ipc.deleteCapture(id); await loadCaptures(); }
   async function saveProject() {
     try {
       await ipc.saveProject({
@@ -526,9 +314,13 @@
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   const duration = (seconds: number) => { const min = Math.round(seconds / 60); return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`; };
   const message = (reason: unknown, fallback: string) => typeof reason === "string" ? reason : reason instanceof Error ? reason.message : fallback;
+  // Panels report outcomes through these rather than writing shared state, so
+  // App stays the single owner of the notice and error lines it renders.
+  const onNotice = (text: string) => { notice = text; error = ""; };
+  const setError = (reason: unknown, fallback: string) => { error = message(reason, fallback); };
 </script>
 
-<div class="overlay" role="dialog" aria-label="Trackit workflow command center">
+<div class="overlay" role="dialog" aria-modal="true" aria-label="Trackit workflow command center">
   <section class:wide={panel === "workflows"} class="card">
     {#if panel}
       <header class="panel-nav">
@@ -537,156 +329,22 @@
       </header>
 
       {#if panel === "capture"}
-        <div class="panel capture-panel">
-          <div class="panel-title"><div><p class="eyebrow">INBOX</p><h1>Capture without switching context</h1></div><span class="panel-icon">+</span></div>
-          <textarea class="capture-input" bind:value={captureText} placeholder="An idea, link, note, or next move…"></textarea>
-          <div class="category-picker">
-            <span class="field-label">Project</span>
-            <div class="category-chips">
-              <button class:active={captureProject === ""} type="button" onclick={() => captureProject = ""}>No project</button>
-              {#each projects as project}
-                <button
-                  class:active={captureProject === project.id}
-                  class="category-chip"
-                  style={`--category-color: ${project.color}`}
-                  type="button"
-                  onclick={() => captureProject = project.id}
-                ><i></i>{project.name}</button>
-              {/each}
-              <button class="new-category" type="button" onclick={() => showProjectCreator = !showProjectCreator}>+ New project</button>
-            </div>
-            {#if showProjectCreator}
-              <div class="project-creator">
-                <input bind:value={newCaptureProjectName} placeholder="Project name" maxlength="80" onkeydown={(event) => event.key === "Enter" && createCaptureProject()} />
-                <input bind:value={newCaptureProjectPath} placeholder="Root folder (optional)" />
-                <input class="color-input" bind:value={newCaptureProjectColor} type="color" aria-label="Project color" />
-                <button class="primary compact" type="button" disabled={!newCaptureProjectName.trim()} onclick={createCaptureProject}>Create</button>
-              </div>
-            {/if}
-          </div>
-          <div class="category-picker">
-            <span class="field-label">Category</span>
-            <div class="category-chips">
-              <button class:active={captureCategory === ""} type="button" onclick={() => captureCategory = ""}>Uncategorized</button>
-              {#each captureCategories as category}
-                <button
-                  class:active={captureCategory === category.id}
-                  class="category-chip"
-                  style={`--category-color: ${category.color}`}
-                  type="button"
-                  onclick={() => captureCategory = category.id}
-                ><i></i>{category.name}</button>
-              {/each}
-              <button class="new-category" type="button" onclick={() => showCategoryCreator = !showCategoryCreator}>+ New category</button>
-            </div>
-            {#if showCategoryCreator}
-              <div class="category-creator">
-                <input bind:value={newCategoryName} placeholder="Category name" maxlength="40" onkeydown={(event) => event.key === "Enter" && createCaptureCategory()} />
-                <input class="color-input" bind:value={newCategoryColor} type="color" aria-label="Category color" />
-                <button class="primary compact" type="button" disabled={!newCategoryName.trim()} onclick={createCaptureCategory}>Create</button>
-              </div>
-            {/if}
-          </div>
-          <div class="form-row capture-fields">
-            <select bind:value={captureType}><option value="text">Text</option><option value="link">Link</option><option value="file">File reference</option></select>
-            <input bind:value={captureTags} placeholder="tags, comma separated" />
-            <button class="primary" type="button" onclick={saveCapture}>Save capture</button>
-          </div>
-          <h2>Recent captures</h2>
-          <div class="stack">{#each captures.slice(0, 8) as capture}<article class="capture-card"><div class="capture-meta">{#if capture.projectName}<span style={`--meta-color: ${capture.projectColor ?? "#78b9e8"}`}>{capture.projectName}</span>{/if}<span style={`--meta-color: ${capture.categoryColor ?? "#78b9e8"}`}>{capture.categoryName ?? capture.captureType}</span></div><p>{capture.content}</p><button class="icon-button" aria-label="Delete capture" onclick={() => deleteCapture(capture.id)}>×</button></article>{:else}<p class="empty">Your capture inbox is clear.</p>{/each}</div>
-        </div>
+        <CapturePanel {onNotice} onError={setError} />
 
       {:else if panel === "workflows"}
-        <div class="studio">
-          <aside class="studio-sidebar">
-            <div class="aside-heading"><div><p class="eyebrow">AUTOMATIONS</p><h2>Workflow studio</h2></div><button class="primary compact" onclick={newWorkflow}>New</button></div>
-            <div class="workflow-list">{#each workflows as workflow}<button class:active-row={editingId === workflow.id} onclick={() => editWorkflow(workflow)}><span class="mini-icon">{workflow.icon}</span><span><strong>{workflow.name}</strong><small>{workflow.description || "No description"}</small></span></button>{:else}<p class="empty">Create your first workflow.</p>{/each}</div>
-            <h3>Starter recipes</h3>
-            <div class="recipe-list">{#each starterRecipes as recipe}<button onclick={() => createRecipe(recipe)}><span>{recipe.icon}</span>{recipe.name}<b>+</b></button>{/each}</div>
-          </aside>
-          <section class="builder">
-            {#if editingId !== null}
-              <div class="builder-heading">
-                <div class="workflow-meta">
-                  <input class="icon-input" bind:value={workflowIcon} maxlength="2" aria-label="Workflow icon" />
-                  <div><input class="title-input" bind:value={workflowName} placeholder="Untitled workflow" /><input class="description-input" bind:value={workflowDescription} placeholder="What does this workflow accomplish?" /></div>
-                </div>
-                <div class="button-row"><button class="secondary" onclick={() => runWorkflow(editingId || "")} disabled={!editingId}>Run</button><button class="primary" onclick={saveWorkflow}>Save workflow</button></div>
-              </div>
-              <div class="workflow-options"><input bind:value={workflowKeywords} placeholder="Keywords: edit, youtube, launch" /><input bind:value={workflowShortcut} placeholder="Shortcut, e.g. Ctrl+Alt+E" /><input class="context-input" bind:value={workflowContexts} placeholder="Only in apps: Code, Premiere, OBS" /></div>
-              {#if requestedCapabilities.length}
-                <div class="grant-editor">
-                  <span>Permissions</span>
-                  <p class="grant-note">This workflow contains blocks that need your permission. Nothing runs until you allow it.</p>
-                  <div class="grant-list">
-                    {#each requestedCapabilities as capability}
-                      <label class:granted={workflowGrants.includes(capability)}>
-                        <input
-                          type="checkbox"
-                          checked={workflowGrants.includes(capability)}
-                          disabled={!editingId}
-                          onchange={() => toggleGrant(capability)}
-                        />
-                        <span><strong>{capability}</strong><small>{CAPABILITY_COPY[capability] ?? capability}</small></span>
-                      </label>
-                    {/each}
-                  </div>
-                  {#if !editingId}<p class="grant-note">Save the workflow first to grant permissions.</p>{/if}
-                </div>
-              {/if}
-              <div class="trigger-editor">
-                <span>Triggers</span>
-                <select bind:value={triggerKind}><option value="schedule">Every N seconds</option><option value="watch">Watched folder</option><option value="deep-link">Deep link</option></select>
-                {#if triggerKind !== "deep-link"}<input bind:value={triggerValue} placeholder={triggerKind === "schedule" ? "300 (minimum 60)" : "Folder path"} />{:else}<code>{editingId ? `trackit://workflow/${editingId}` : "Save to create link"}</code>{/if}
-                <button class="secondary" onclick={saveTrigger}>Add</button>
-                <div class="trigger-list">{#each workflowTriggers as trigger}<button title={trigger.lastError ?? ""} onclick={() => removeTrigger(trigger.id)}>{trigger.triggerKind} · {trigger.config} <b>×</b></button>{/each}</div>
-              </div>
-              <div class="flow">
-                {#each workflowNodes as node, index (node.id)}
-                  <article class="flow-node">
-                    <div class="connector"></div>
-                    <span class="node-icon">{blocks.find((block) => block.kind === node.kind)?.icon ?? "›"}</span>
-                    <div class="node-content">
-                      <div class="node-heading"><input value={node.label} onchange={(event) => updateNodeLabel(index, event.currentTarget.value)} /><code>{node.kind}</code></div>
-                      {#if node.kind === "open"}
-                        <div class="node-path-tools">
-                          <button class="secondary" type="button" onclick={() => selectNodePath(index, "target", false)}>Choose app / file</button>
-                          <button class="secondary" type="button" onclick={() => selectNodePath(index, "target", true)}>Choose folder</button>
-                          <small>{String(node.config.target || "No target selected")}</small>
-                        </div>
-                      {:else if node.kind === "process"}
-                        <div class="node-path-tools">
-                          <button class="secondary" type="button" onclick={() => selectNodePath(index, "executable", false)}>Choose app / executable</button>
-                          <button class="secondary" type="button" onclick={() => selectNodePath(index, "cwd", true)}>Choose working folder</button>
-                          <small>{String(node.config.executable || "No executable selected")}</small>
-                        </div>
-                      {:else if node.kind === "shell"}
-                        <div class="node-path-tools">
-                          <button class="secondary" type="button" onclick={() => selectNodePath(index, "cwd", true)}>Choose working folder</button>
-                          <small>{String(node.config.cwd || "No working folder selected")}</small>
-                        </div>
-                      {/if}
-                      <textarea class="config-editor" spellcheck="false" value={JSON.stringify(node.config, null, 2)} onblur={(event) => updateNodeConfig(index, event.currentTarget.value)}></textarea>
-                      <label><input type="checkbox" checked={node.continueOnError} onchange={(event) => workflowNodes = workflowNodes.map((item, current) => current === index ? { ...item, continueOnError: event.currentTarget.checked } : item)} /> Continue if this block fails</label>
-                    </div>
-                    <div class="node-actions"><button onclick={() => moveNode(index, -1)} disabled={index === 0}>↑</button><button onclick={() => moveNode(index, 1)} disabled={index === workflowNodes.length - 1}>↓</button><button onclick={() => removeNode(index)}>×</button></div>
-                  </article>
-                {/each}
-                <button class="add-block" onclick={() => addBlockOpen = !addBlockOpen}>+ Add action block</button>
-                {#if addBlockOpen}<div class="block-library">{#each blocks as block}<button onclick={() => addBlock(block)}><span>{block.icon}</span><strong>{block.label}</strong><small>{block.kind}</small></button>{/each}</div>{/if}
-              </div>
-              <details class="transfer"><summary>Import / export</summary><textarea bind:value={transferJson} placeholder="Portable workflow JSON"></textarea><div class="button-row"><button class="secondary" onclick={() => editingId && exportWorkflow(editingId)}>Export current</button><button class="secondary" onclick={importWorkflow}>Import as copy</button>{#if editingId}<button class="danger" onclick={() => removeWorkflow(workflows.find((item) => item.id === editingId)!)}>Delete workflow</button>{/if}</div></details>
-            {:else}
-              <div class="studio-empty"><span>⌘</span><h1>Build your creative command center</h1><p>Choose a workflow, begin from a polished recipe, or create one from scratch.</p><button class="primary" onclick={newWorkflow}>Create workflow</button></div>
-            {/if}
-          </section>
-        </div>
+        <WorkflowStudio
+          {commands}
+          {onNotice}
+          onError={setError}
+          onLauncherChanged={refreshLauncher}
+          onRun={runWorkflow}
+        />
 
       {:else if panel === "projects"}
         <div class="panel">
           <div class="panel-title"><div><p class="eyebrow">CONTEXTS</p><h1>Project modes</h1><p>One command opens the working context, not just one app.</p></div><span class="panel-icon">P</span></div>
           <div class="project-form"><input bind:value={projectName} placeholder="Project name" /><input bind:value={projectPath} placeholder="Root folder or project file" /><select bind:value={projectWorkflow}><option value="">Open the root path only</option>{#each workflows as workflow}<option value={workflow.id}>Run: {workflow.name}</option>{/each}</select><button class="primary" onclick={saveProject}>Create mode</button></div>
-          <div class="project-grid">{#each projects as project}<article style={`--project:${project.color}`}><span class="project-dot"></span><div><h3>{project.name}</h3><p>{project.description || project.rootPath || "Workflow-backed project"}</p></div><div class="button-row"><button class="secondary" onclick={() => launchProject(project)}>Launch</button><button class="icon-button" onclick={() => removeProject(project.id)}>×</button></div></article>{:else}<p class="empty">No project modes yet.</p>{/each}</div>
+          <div class="project-grid">{#each projects as project}<article style={`--project:${project.color}`}><span class="project-dot"></span><div><h3>{project.name}</h3><p>{project.description || project.rootPath || "Workflow-backed project"}</p></div><div class="button-row"><button class="secondary" onclick={() => launchProject(project)}>Launch</button><button type="button" class="icon-button" aria-label={`Delete project ${project.name}`} onclick={() => removeProject(project.id)}><span aria-hidden="true">×</span></button></div></article>{:else}<p class="empty">No project modes yet.</p>{/each}</div>
         </div>
 
       {:else if panel === "dashboard"}
@@ -710,7 +368,7 @@
           <div class="bundle-row"><input bind:value={extensionPath} placeholder="Path to .trackit-extension or Developer Mode directory" /><button class="primary" onclick={installBundle}>Install bundle</button></div>
           <textarea class="manifest" bind:value={manifestJson} spellcheck="false" placeholder={manifestPlaceholder}></textarea>
           <div class="button-row"><label class="check"><input type="checkbox" bind:checked={developerMode} /> Developer hot reload</label><button class="primary" onclick={installManifest}>Review and install</button></div>
-          <div class="stack">{#each extensions as extension}<article class="extension-card"><span class="mini-icon">E</span><div><strong>{extension.name} <small>v{extension.version}</small></strong><p>{parseJson<{ permissions?: string[] }>(extension.manifest, {}).permissions?.join(" · ") || "No elevated permissions"}</p></div><button class="secondary" onclick={() => grantAll(extension)}>Grant declared</button><button class="icon-button" onclick={() => removeExtension(extension.id)}>×</button></article>{:else}<p class="empty">No local extensions installed.</p>{/each}</div>
+          <div class="stack">{#each extensions as extension}<article class="extension-card"><span class="mini-icon">E</span><div><strong>{extension.name} <small>v{extension.version}</small></strong><p>{parseJson<{ permissions?: string[] }>(extension.manifest, {}).permissions?.join(" · ") || "No elevated permissions"}</p></div><button class="secondary" onclick={() => grantAll(extension)}>Grant declared</button><button type="button" class="icon-button" aria-label={`Uninstall ${extension.name}`} onclick={() => removeExtension(extension.id)}><span aria-hidden="true">×</span></button></article>{:else}<p class="empty">No local extensions installed.</p>{/each}</div>
         </div>
 
       {:else if panel === "settings"}
@@ -750,14 +408,52 @@
       <div class="picker">
         <button class="ghost" onclick={() => picker = null}>← Commands</button>
         <div class="panel-title"><div><p class="eyebrow">ROUTINE</p><h1>{title(picker)}</h1><p>Choose a duration, then get back to the work.</p></div><span class="panel-icon">{picker.charAt(0).toUpperCase()}</span></div>
-        <div class="option-list">{#each pickerOptions as option}<button onclick={() => beginRoutine(option.value)}><strong>{option.primary}</strong><small>{option.secondary}</small><span>↵</span></button>{/each}</div>
+        <!-- Focusable because it owns aria-activedescendant: unlike the launcher
+             there is no search field here, so the list itself takes focus and a
+             screen reader announces the highlighted duration. -->
+        <div
+          class="option-list"
+          bind:this={pickerEl}
+          role="listbox"
+          tabindex="0"
+          aria-label="Routine duration"
+          aria-activedescendant={pickerOptions[selectedIndex] ? `duration-${pickerOptions[selectedIndex].value}` : undefined}
+        >
+          {#each pickerOptions as option, index}
+            <button
+              type="button"
+              id={`duration-${option.value}`}
+              class:selected={selectedIndex === index}
+              role="option"
+              aria-selected={selectedIndex === index}
+              onclick={() => beginRoutine(option.value)}
+            >
+              <strong>{option.primary}</strong><small>{option.secondary}</small>
+              <span aria-hidden="true">↵</span>
+            </button>
+          {/each}
+        </div>
         {#if error}<p class="error">{error}</p>{/if}
       </div>
 
     {:else}
       <header class="search-bar">
-        <span class="mark">T</span>
-        <input bind:this={searchEl} bind:value={query} oninput={() => selectedIndex = 0} placeholder="What do you want to make happen?" autocomplete="off" spellcheck="false" />
+        <span class="mark" aria-hidden="true">T</span>
+        <!-- Wired as a combobox so a screen reader announces the highlighted row
+             as the arrow keys move through the list below. -->
+        <input
+          bind:this={searchEl}
+          bind:value={query}
+          oninput={() => selectedIndex = 0}
+          placeholder="What do you want to make happen?"
+          aria-label="Search commands"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="command-list"
+          aria-activedescendant={filtered[selectedIndex] ? `command-${filtered[selectedIndex].id}` : undefined}
+          autocomplete="off"
+          spellcheck="false"
+        />
         <kbd>Esc</kbd>
       </header>
       {#if workflowRun || routine}
@@ -767,11 +463,13 @@
           <span>{workflowRun ? `${workflowRun.currentIndex + 1}/${workflowRun.stepCount}` : clock(routine?.isTracking ? routine.elapsedSec : routine?.remainingSec ?? 0)} · stop</span>
         </button>
       {/if}
-      <div class="command-list" role="listbox">
+      <div class="command-list" id="command-list" role="listbox" aria-label="Commands">
         {#each filtered as command, index (command.id)}
           {#if index === 0 || command.category !== filtered[index - 1]?.category}<div class="group-label">{command.category}</div>{/if}
-          <button class:selected={selectedIndex === index} role="option" aria-selected={selectedIndex === index} onmouseenter={() => selectedIndex = index} onclick={() => runCommand(command)}>
-            <span class="command-icon">{command.icon}</span>
+          <!-- No onmouseenter: moving the mouse used to overwrite the keyboard
+               highlight, so an arrow-key selection jumped under the cursor. -->
+          <button type="button" id={`command-${command.id}`} class:selected={selectedIndex === index} role="option" aria-selected={selectedIndex === index} onclick={() => runCommand(command)}>
+            <span class="command-icon" aria-hidden="true">{command.icon}</span>
             <span class="command-copy"><strong>{command.title}</strong><small>{command.description}</small></span>
             {#if command.shortcut}<kbd>{command.shortcut}</kbd>{:else}<span class="source">{command.sourceKind === "builtin" ? "" : command.sourceKind}</span>{/if}
           </button>

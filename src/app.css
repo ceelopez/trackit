@@ -15,6 +15,13 @@
 html, body, #app { width: 100%; height: 100%; margin: 0; }
 html, body { overflow: hidden; background: transparent; }
 body { color: var(--text); user-select: none; -webkit-user-select: none; }
+/* Chrome is non-selectable so dragging the frameless window never starts a text
+   selection, but content the user might reasonably want to copy — captured
+   ideas, error text, recorded output — has to opt back in. */
+p, code, pre, .capture-card p, .error, .notice, .run-error, .capture-content {
+  user-select: text;
+  -webkit-user-select: text;
+}
 button, input, textarea, select { font: inherit; }
 button { color: inherit; }
 
@@ -173,7 +180,11 @@ select option { background: var(--surface); }
 
 .picker { padding: 20px; }.picker .panel-title { margin-top: 20px; }.option-list { display: grid; gap: 6px; }.option-list button { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding: 12px; border: 1px solid rgba(255,255,255,.07); border-radius: 9px; background: rgba(255,255,255,.025); text-align: left; cursor: pointer; }
 .input-stack { display:grid; gap:10px; margin-bottom:14px; }.input-stack label { display:grid; gap:5px; color:var(--muted); font-size:10px; }.input-stack label > input:not([type="checkbox"]) { width:100%; padding:9px; color:var(--text); }.input-stack input[type="checkbox"] { justify-self:start; }
-.option-list button:hover { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); }.option-list strong { font-size: 12px; }.option-list small { grid-row: 2; color: var(--muted); font-size: 9px; }.option-list span { grid-row: 1/3; grid-column: 2; align-self: center; color: var(--accent); }
+/* `.selected` tracks the keyboard highlight, so arrow keys are visible here the
+   same way they are in the command list. */
+.option-list button:hover, .option-list button.selected { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); }
+.option-list:focus { outline: none; }
+.option-list:focus-visible button.selected { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }.option-list strong { font-size: 12px; }.option-list small { grid-row: 2; color: var(--muted); font-size: 9px; }.option-list span { grid-row: 1/3; grid-column: 2; align-self: center; color: var(--accent); }
 
 ::-webkit-scrollbar { width: 8px; } ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: color-mix(in srgb, var(--muted) 32%, transparent); background-clip: padding-box; }
 
