@@ -201,16 +201,30 @@ async fn start(
     Ok(routine_id)
 }
 
+/// Ends a timed routine early. `false` means nothing was running.
+///
+/// `async` on purpose: a sync Tauri command runs on the main thread, so the
+/// SQLite write this performs would block the UI. `detach_active` ends the
+/// routine immediately and the write happens after.
 #[tauri::command]
-pub fn cancel_routine(app: AppHandle) -> bool {
-    timer::cancel_routine(&app)
+pub async fn cancel_routine(app: AppHandle) -> Result<bool, String> {
+    let Some(task) = timer::detach_active(&app, Some(false))? else {
+        return Ok(false);
+    };
+    timer::persist_finish(&app, task).await;
+    Ok(true)
 }
 
+/// Stops an open-ended learning session, recording it as completed.
 #[tauri::command]
-pub fn stop_learning(app: AppHandle) -> Result<(), String> {
-    timer::stop_tracker(&app)
+pub async fn stop_learning(app: AppHandle) -> Result<(), String> {
+    let task = timer::detach_active(&app, Some(true))?
+        .ok_or("No activity is running")?;
+    timer::persist_finish(&app, task).await;
+    Ok(())
 }
 
+/// Stays synchronous: this only flips an atomic flag, with no database work.
 #[tauri::command]
 pub fn skip_break(app: AppHandle) -> Result<(), String> {
     timer::skip_break(&app)

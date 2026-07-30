@@ -521,74 +521,55 @@ fn run_tracker(app: AppHandle, ctx: RoutineCtx) {
     }
 }
 
-pub fn cancel_routine(app: &AppHandle) -> bool {
-    let Some(routine) = take_active(app) else {
-        return false;
-    };
-    routine.cancel.store(true, Ordering::SeqCst);
-    let index = routine.current_phase.load(Ordering::SeqCst);
-    let phase = routine.plan.phase_at(index);
-    let credited = elapsed_credit(&routine, phase);
-    persist_finish(
-        app,
-        routine.routine_id,
-        Some(phase.id),
-        "cancelled",
-        "cancelled",
-        credited,
-    );
-    set_tray_tooltip(app, IDLE_TOOLTIP);
-    hide_timer_window(app);
-    let _ = app.emit(CANCELLED_EVENT, ());
-    true
+/// The SQLite writes still owed after an activity has been detached.
+pub struct FinishTask {
+    routine_id: i64,
+    phase_id: i64,
+    routine_status: &'static str,
+    phase_status: &'static str,
+    credited_sec: i64,
 }
 
-/// Stops an open-ended activity and records it as completed rather than cancelled.
-pub fn stop_tracker(app: &AppHandle) -> Result<(), String> {
-    let routine = take_active(app).ok_or("No activity is running")?;
-    if !routine.is_tracking {
-        // Put it back: this caller asked for the wrong thing and the routine is
-        // still live.
-        restore_active(app, routine);
-        return Err("The active routine is not a tracker".into());
+/// Ends the active activity **without touching the database**.
+///
+/// Split from persistence because the callers are latency-sensitive: sync Tauri
+/// commands and tray menu handlers both run on the main thread, so doing a SQLite
+/// write inline froze the UI. Detaching first also makes the interaction feel
+/// instant and makes a double-click idempotent — the second call sees `None`.
+///
+/// `expect_tracker` asserts what the caller believes is running: `Some(true)` for
+/// an open-ended tracker, `Some(false)` for a timed routine, `None` to accept
+/// either. A mismatch restores the activity rather than discarding it.
+pub fn detach_active(
+    app: &AppHandle,
+    expect_tracker: Option<bool>,
+) -> Result<Option<FinishTask>, String> {
+    let Some(routine) = take_active(app) else {
+        return Ok(None);
+    };
+    if let Some(expected) = expect_tracker {
+        if routine.is_tracking != expected {
+            restore_active(app, routine);
+            return Err(if expected {
+                "The active routine is not a learning session".into()
+            } else {
+                "A learning session is running; stop it instead".into()
+            });
+        }
     }
     routine.cancel.store(true, Ordering::SeqCst);
-    let phase = routine.plan.first();
-    let credited = routine.remaining.load(Ordering::SeqCst).max(0);
-    persist_finish(
-        app,
-        routine.routine_id,
-        Some(phase.id),
-        "completed",
-        "completed",
-        credited,
-    );
-    set_tray_tooltip(app, IDLE_TOOLTIP);
-    hide_timer_window(app);
-    let _ = app.emit(COMPLETED_EVENT, ());
-    Ok(())
-}
-
-/// Ends whatever is active, recording a tracker as completed and a timed routine
-/// as cancelled. This is what the tray's "End Routine" item and any other
-/// non-specific stop should use.
-pub fn end_active(app: &AppHandle) -> bool {
-    let Some(routine) = take_active(app) else {
-        return false;
-    };
+    // A tracker has no planned end, so stopping it *is* completing it; ending a
+    // timed routine early is a cancellation.
     let (routine_status, phase_status) = end_status(routine.is_tracking);
-    routine.cancel.store(true, Ordering::SeqCst);
     let index = routine.current_phase.load(Ordering::SeqCst);
     let phase = routine.plan.phase_at(index);
-    let credited = elapsed_credit(&routine, phase);
-    persist_finish(
-        app,
-        routine.routine_id,
-        Some(phase.id),
+    let task = FinishTask {
+        routine_id: routine.routine_id,
+        phase_id: phase.id,
         routine_status,
         phase_status,
-        credited,
-    );
+        credited_sec: elapsed_credit(&routine, phase),
+    };
     set_tray_tooltip(app, IDLE_TOOLTIP);
     hide_timer_window(app);
     let _ = app.emit(
@@ -599,7 +580,42 @@ pub fn end_active(app: &AppHandle) -> bool {
         },
         (),
     );
-    true
+    Ok(Some(task))
+}
+
+/// Writes out what `detach_active` returned. Failures are surfaced through
+/// `record` rather than propagated: the activity has already ended either way.
+pub async fn persist_finish(app: &AppHandle, task: FinishTask) {
+    let pool = match app.db() {
+        Ok(pool) => pool,
+        Err(error) => {
+            record(app, "closing out the routine", Err(error));
+            return;
+        }
+    };
+    record(
+        app,
+        "saving the phase result",
+        db::finish_routine_phase(&pool, task.phase_id, task.phase_status, task.credited_sec).await,
+    );
+    record(
+        app,
+        "saving the routine result",
+        db::finish_routine(&pool, task.routine_id, task.routine_status).await,
+    );
+}
+
+/// Ends whatever is active from a context that cannot await — the tray menu.
+/// Detaches synchronously, then persists on the async runtime.
+pub fn end_active(app: &AppHandle) {
+    match detach_active(app, None) {
+        Ok(Some(task)) => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move { persist_finish(&handle, task).await });
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("trackit: could not end the active routine: {error}"),
+    }
 }
 
 pub fn skip_break(app: &AppHandle) -> Result<(), String> {
@@ -709,37 +725,6 @@ fn record(app: &AppHandle, what: &str, result: Result<(), String>) {
             message,
         },
     );
-}
-
-fn persist_finish(
-    app: &AppHandle,
-    routine_id: i64,
-    phase_id: Option<i64>,
-    routine_status: &str,
-    phase_status: &str,
-    credited_sec: i64,
-) {
-    let pool = match app.db() {
-        Ok(pool) => pool,
-        Err(error) => {
-            record(app, "closing out the routine", Err(error));
-            return;
-        }
-    };
-    tauri::async_runtime::block_on(async {
-        if let Some(phase_id) = phase_id {
-            record(
-                app,
-                "saving the phase result",
-                db::finish_routine_phase(&pool, phase_id, phase_status, credited_sec).await,
-            );
-        }
-        record(
-            app,
-            "saving the routine result",
-            db::finish_routine(&pool, routine_id, routine_status).await,
-        );
-    });
 }
 
 fn start_phase(app: &AppHandle, phase_id: i64) {

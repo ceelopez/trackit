@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { ipc } from "./lib/ipc";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
   import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
 
@@ -14,16 +14,17 @@
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
   const away = (seconds: number) => seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.round(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h ${Math.round((seconds % 3600) / 60)}m`;
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
-  async function hide(event: MouseEvent) { event.stopPropagation(); await invoke("hide_timer_window"); }
-  async function skip(event: MouseEvent) { event.stopPropagation(); await invoke("skip_break"); }
+  async function hide(event: MouseEvent) { event.stopPropagation(); await ipc.hideTimerWindow(); }
+  async function skip(event: MouseEvent) { event.stopPropagation(); await ipc.skipBreak(); }
   async function end(event: MouseEvent) {
     event.stopPropagation();
-    if (workflow?.status === "running") await invoke("cancel_workflow");
-    else if (routine) await invoke(routine.isTracking ? "stop_learning" : "cancel_routine");
+    if (workflow?.status === "running") await ipc.cancelWorkflow();
+    else if (routine?.isTracking) await ipc.stopLearning();
+    else if (routine) await ipc.cancelRoutine();
   }
   async function retry(event: MouseEvent) {
     event.stopPropagation();
-    if (workflow) await invoke("retry_workflow", { runId: workflow.runId });
+    if (workflow) await ipc.retryWorkflow(workflow.runId);
   }
 </script>
 

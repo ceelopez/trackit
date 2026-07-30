@@ -1,123 +1,21 @@
-export interface LauncherCommand {
-  id: string;
-  sourceKind: "builtin" | "workflow" | "extension";
-  sourceId?: string;
-  title: string;
-  description: string;
-  keywords: string;
-  category: string;
-  icon: string;
-  actionKind: "routine" | "panel" | "workflow" | "extension";
-  actionRef: string;
-  inputSchema: string;
-  contextRule?: string;
-  shortcut?: string;
-}
+/**
+ * Pure launcher helpers.
+ *
+ * IPC payload types moved to `./types`; they are re-exported here so existing
+ * imports keep working while call sites migrate to `./ipc`.
+ */
 
-export interface WorkflowNode {
-  id: string;
-  kind: string;
-  label: string;
-  config: Record<string, unknown>;
-  enabled: boolean;
-  continueOnError: boolean;
-}
-
-export interface Workflow {
-  id: string;
-  name: string;
-  description: string;
-  icon: string;
-  keywords: string;
-  definition: string;
-  enabled: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
+export * from "./types";
+import type { LauncherCommand } from "./types";
 
 /**
- * Result of importing a workflow file.
+ * Parses JSON that came from the database, falling back rather than throwing.
  *
- * The workflow is saved with **no** granted capabilities regardless of what the
- * file contains — `requested` and `dangerous` exist so the user can be shown
- * what it wants to do before granting anything.
+ * The `as T` is an unchecked assertion, not validation — every caller is reading
+ * a string a user or an extension author wrote, so treat the result as a hint
+ * about shape rather than a guarantee. `CommandInput` is deliberately declared
+ * with all-optional fields for this reason.
  */
-export interface ImportedWorkflow {
-  workflow: Workflow;
-  /** Capability names the definition would need: "process", "shell", "network". */
-  requested: string[];
-  /** Human-readable summary of each dangerous block, e.g. `shell: echo hi`. */
-  dangerous: string[];
-}
-
-export interface Project {
-  id: string;
-  name: string;
-  description: string;
-  color: string;
-  rootPath?: string;
-  workflowId?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface Capture {
-  id: number;
-  captureType: string;
-  content: string;
-  sourceApp?: string;
-  projectId?: string;
-  projectName?: string;
-  projectColor?: string;
-  categoryId?: string;
-  categoryName?: string;
-  categoryColor?: string;
-  tags: string;
-  createdAt: string;
-}
-
-export interface CaptureCategory {
-  id: string;
-  name: string;
-  color: string;
-  captureCount: number;
-}
-
-export interface Theme {
-  id: string;
-  name: string;
-  tokens: string;
-  builtIn: boolean;
-}
-
-export interface ExtensionRecord {
-  id: string;
-  name: string;
-  version: string;
-  manifest: string;
-  enabled: boolean;
-  developerMode: boolean;
-}
-
-export interface CreativeReview {
-  completedWorkflows: number;
-  failedWorkflows: number;
-  capturesToday: number;
-  projectsTouched: number;
-  recentRuns: Array<{
-    id: number;
-    workflowId: string;
-    workflowName: string;
-    triggerKind: string;
-    status: string;
-    currentStep?: string;
-    startedAt: string;
-    endedAt?: string;
-    error?: string;
-  }>;
-  recentCaptures: Capture[];
-}
-
 export function parseJson<T>(value: string, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
 }

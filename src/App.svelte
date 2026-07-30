@@ -1,30 +1,28 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { ipc, isTauri } from "./lib/ipc";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
   import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
-  import {
-    fuzzyScore, parseJson,
-    type Capture, type CaptureCategory, type CreativeReview, type ExtensionRecord,
-    type ImportedWorkflow, type LauncherCommand,
-    type Project, type Theme, type Workflow, type WorkflowNode,
-  } from "./lib/platform";
+  import { fuzzyScore, parseJson } from "./lib/platform";
+  import type {
+    ActiveContext, AppSettings, Capture, CaptureCategory, CommandInput, CreativeReview, Dashboard,
+    ExtensionRecord, LauncherCommand, Project, Theme, Workflow, WorkflowCapability, WorkflowNode,
+    WorkflowTrigger,
+  } from "./lib/types";
 
+  /** Which full-screen panel the overlay is showing, if any. Pure UI, not an IPC payload. */
   type Panel = "dashboard" | "settings" | "capture" | "workflows" | "projects" | "extensions";
   interface RoutineOption { value: number; primary: string; secondary: string; }
-  interface AppSettings { dailyGoalMin: number; favoriteThreshold: number; }
-  interface RecentActivity { kind: string; startedAt: string; status: string; durationSec: number; }
-  interface Dashboard { todaySec: number; monthSec: number; todayCount: number; monthCount: number; dailyGoalMin: number; currentStreak: number; recent: RecentActivity[]; }
-  interface WorkflowTrigger { id: string; workflowId: string; triggerKind: string; config: string; enabled: boolean; lastFired?: string; lastError?: string; }
-  interface ActiveContext { app: string; title: string; workingDirectory: string; }
-  interface CommandInput { name: string; title?: string; type?: string; required?: boolean; default?: unknown; }
+
+  const PANELS: readonly Panel[] = ["dashboard", "settings", "capture", "workflows", "projects", "extensions"];
+  const isPanel = (value: string): value is Panel => (PANELS as readonly string[]).includes(value);
 
   // Mirrors `workflow::required_capability` in src-tauri/src/workflow.rs. The
   // backend is authoritative — this only drives what the grant UI offers.
-  const CAPABILITY_BY_KIND: Record<string, string> = { process: "process", shell: "shell", http: "network", ai: "network" };
-  const CAPABILITY_COPY: Record<string, string> = {
+  const CAPABILITY_BY_KIND: Record<string, WorkflowCapability> = { process: "process", shell: "shell", http: "network", ai: "network" };
+  const CAPABILITY_COPY: Record<WorkflowCapability, string> = {
     process: "Launch programs on your computer",
     shell: "Run shell scripts with your full account access",
     network: "Send and receive data over the network",
@@ -122,9 +120,9 @@
   let workflowNodes = $state<WorkflowNode[]>([]);
   let workflowTriggers = $state<WorkflowTrigger[]>([]);
   /** Capabilities the user has granted the workflow being edited. */
-  let workflowGrants = $state<string[]>([]);
+  let workflowGrants = $state<WorkflowCapability[]>([]);
   /** What the edited workflow's blocks would need in order to run. */
-  let requestedCapabilities = $derived([...new Set(workflowNodes.map((node) => CAPABILITY_BY_KIND[node.kind]).filter((cap): cap is string => Boolean(cap)))]);
+  let requestedCapabilities = $derived([...new Set(workflowNodes.map((node) => CAPABILITY_BY_KIND[node.kind]).filter((cap): cap is WorkflowCapability => Boolean(cap)))]);
   let triggerKind = $state("schedule");
   let triggerValue = $state("300");
   let addBlockOpen = $state(false);
@@ -189,8 +187,8 @@
   async function refreshLauncher() {
     try {
       [commands, activeContext] = await Promise.all([
-        invoke<LauncherCommand[]>("list_launcher_commands"),
-        invoke<ActiveContext>("get_active_context"),
+        ipc.listLauncherCommands(),
+        ipc.getActiveContext(),
       ]);
       selectedIndex = 0;
       window.setTimeout(() => searchEl?.focus(), 0);
@@ -231,18 +229,24 @@
         commandArgs = Object.fromEntries(inputs.map((field) => [field.name, field.default ?? (field.type === "boolean" ? false : "")]));
         return;
       }
-      if (command.actionKind === "panel") { await openPanel(command.actionRef as Panel); return; }
+      if (command.actionKind === "panel") {
+        // `actionRef` is a free-form database column, so validate rather than
+        // cast: an unrecognised value used to render a blank overlay silently.
+        if (!isPanel(command.actionRef)) throw new Error(`Unknown panel: ${command.actionRef}`);
+        await openPanel(command.actionRef);
+        return;
+      }
       if (command.actionKind === "workflow") {
-        await invoke("run_workflow", { workflowId: command.actionRef, input, triggerKind: "launcher" });
+        await ipc.runWorkflow(command.actionRef, input, "launcher");
         await hide();
         return;
       }
       if (command.actionKind === "extension") {
-        await invoke("run_extension_command", { actionRef: command.actionRef, input });
+        await ipc.runExtensionCommand(command.actionRef, input);
         await hide();
         return;
       }
-      if (command.actionRef === "learning") { await invoke("start_learning"); await hide(); return; }
+      if (command.actionRef === "learning") { await ipc.startLearning(); await hide(); return; }
       picker = command.actionRef;
       selectedIndex = 0;
     } catch (reason) { error = message(reason, "Could not run command."); }
@@ -255,19 +259,19 @@
   }
   async function beginRoutine(value: number) {
     try {
-      if (picker === "focus") await invoke("start_focus", { rounds: value });
-      else if (picker === "relax") await invoke("start_relax", { durationMin: value });
-      else if (picker === "meditation") await invoke("start_meditation", { durationMin: value });
-      else await invoke("start_timer", { durationMin: value });
+      if (picker === "focus") await ipc.startFocus(value);
+      else if (picker === "relax") await ipc.startRelax(value);
+      else if (picker === "meditation") await ipc.startMeditation(value);
+      else await ipc.startTimer(value);
       await hide();
     } catch (reason) { error = message(reason, "Could not start routine."); }
   }
   async function openPanel(next: Panel) {
     panel = next; picker = null; query = ""; error = ""; notice = "";
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (!isTauri) return;
     if (next === "dashboard") {
       [dashboard, review, captures] = await Promise.all([
-        invoke<Dashboard>("get_dashboard"), invoke<CreativeReview>("creative_review"), invoke<Capture[]>("list_captures", { limit: 8 }),
+        ipc.getDashboard(), ipc.creativeReview(), ipc.listCaptures(8),
       ]);
     }
     if (next === "workflows") await loadWorkflows();
@@ -275,18 +279,18 @@
     if (next === "capture") { await Promise.all([loadProjects(), loadCaptures(), loadCaptureCategories()]); window.setTimeout(() => document.querySelector<HTMLTextAreaElement>(".capture-input")?.focus(), 0); }
     if (next === "settings") {
       [settings, themes, activeTheme, extensions, launcherShortcut] = await Promise.all([
-        invoke<AppSettings>("get_settings"), invoke<Theme[]>("list_themes"), invoke<Theme>("get_active_theme"), invoke<ExtensionRecord[]>("list_extensions"), invoke<string>("get_launcher_shortcut"),
+        ipc.getSettings(), ipc.listThemes(), ipc.getActiveTheme(), ipc.listExtensions(), ipc.getLauncherShortcut(),
       ]);
     }
-    if (next === "extensions") extensions = await invoke("list_extensions");
+    if (next === "extensions") extensions = await ipc.listExtensions();
   }
   function closePanel() {
     panel = null; editingId = null; addBlockOpen = false; error = ""; notice = ""; void refreshLauncher();
   }
-  async function loadWorkflows() { workflows = await invoke("list_workflows"); }
-  async function loadProjects() { projects = await invoke("list_projects"); }
-  async function loadCaptures() { captures = await invoke("list_captures", { limit: 50 }); }
-  async function loadCaptureCategories() { captureCategories = await invoke("list_capture_categories"); }
+  async function loadWorkflows() { workflows = await ipc.listWorkflows(); }
+  async function loadProjects() { projects = await ipc.listProjects(); }
+  async function loadCaptures() { captures = await ipc.listCaptures(50); }
+  async function loadCaptureCategories() { captureCategories = await ipc.listCaptureCategories(); }
   function newWorkflow() {
     editingId = ""; workflowName = ""; workflowDescription = ""; workflowIcon = "W"; workflowKeywords = ""; workflowShortcut = ""; workflowContexts = ""; workflowNodes = []; workflowTriggers = []; transferJson = ""; workflowGrants = [];
   }
@@ -297,18 +301,18 @@
     const command = commands.find((item) => item.id === `workflow.${workflow.id}`);
     workflowContexts = parseJson<Array<{ apps?: string[] }>>(command?.contextRule ?? "[]", [])[0]?.apps?.join(", ") ?? "";
     [workflowTriggers, workflowGrants] = await Promise.all([
-      invoke<WorkflowTrigger[]>("list_workflow_triggers", { workflowId: workflow.id }),
-      invoke<string[]>("list_workflow_grants", { id: workflow.id }),
+      ipc.listWorkflowTriggers(workflow.id),
+      ipc.listWorkflowGrants(workflow.id),
     ]);
   }
   /** Grants are authorization, so this is only ever driven by a direct click. */
-  async function toggleGrant(capability: string) {
+  async function toggleGrant(capability: WorkflowCapability) {
     if (!editingId) { error = "Save the workflow before granting it capabilities."; return; }
     const next = workflowGrants.includes(capability)
       ? workflowGrants.filter((held) => held !== capability)
       : [...workflowGrants, capability];
     try {
-      workflowGrants = await invoke<string[]>("set_workflow_grants", { id: editingId, capabilities: next });
+      workflowGrants = await ipc.setWorkflowGrants(editingId, next);
       notice = next.includes(capability) ? `Granted: ${CAPABILITY_COPY[capability] ?? capability}.` : "Capability revoked.";
     } catch (reason) { error = message(reason, "Could not change capabilities."); }
   }
@@ -353,14 +357,14 @@
   async function saveWorkflow() {
     if (!workflowName.trim()) { error = "Give the workflow a name."; return; }
     try {
-      const saved = await invoke<Workflow>("save_workflow", { workflow: {
+      const saved = await ipc.saveWorkflow({
         id: editingId || null, name: workflowName, description: workflowDescription, icon: workflowIcon || "W",
         keywords: workflowKeywords.split(",").map((item) => item.trim()).filter(Boolean),
         definition: { version: 1, nodes: workflowNodes }, enabled: true,
-      } });
+      });
       editingId = saved.id;
-      if (workflowShortcut.trim()) await invoke("save_command_shortcut", { commandId: `workflow.${saved.id}`, shortcut: workflowShortcut.trim() });
-      await invoke("save_command_context", { commandId: `workflow.${saved.id}`, apps: workflowContexts.split(",").map((app) => app.trim()).filter(Boolean) });
+      if (workflowShortcut.trim()) await ipc.saveCommandShortcut(`workflow.${saved.id}`, workflowShortcut.trim());
+      await ipc.saveCommandContext(`workflow.${saved.id}`, workflowContexts.split(",").map((app) => app.trim()).filter(Boolean));
       notice = "Workflow saved and available in the launcher.";
       await loadWorkflows();
       await refreshLauncher();
@@ -370,36 +374,36 @@
     if (!editingId) { error = "Save the workflow before adding an automatic trigger."; return; }
     const config = triggerKind === "schedule" ? { intervalSeconds: Number(triggerValue) } : triggerKind === "watch" ? { path: triggerValue } : {};
     try {
-      await invoke("save_workflow_trigger", { trigger: { id: null, workflowId: editingId, triggerKind, config, enabled: true } });
-      workflowTriggers = await invoke("list_workflow_triggers", { workflowId: editingId });
+      await ipc.saveWorkflowTrigger({ id: null, workflowId: editingId, triggerKind, config, enabled: true });
+      workflowTriggers = await ipc.listWorkflowTriggers(editingId);
       notice = "Trigger is active.";
     } catch (reason) { error = message(reason, "Could not save trigger."); }
   }
   async function removeTrigger(id: string) {
-    await invoke("delete_workflow_trigger", { id });
+    await ipc.deleteWorkflowTrigger(id);
     workflowTriggers = workflowTriggers.filter((trigger) => trigger.id !== id);
   }
   async function createRecipe(recipe: typeof starterRecipes[number]) {
-    const saved = await invoke<Workflow>("save_workflow", { workflow: {
+    const saved = await ipc.saveWorkflow({
       id: null, name: recipe.name, description: recipe.description, icon: recipe.icon,
       keywords: ["starter", "recipe"], definition: { version: 1, nodes: recipe.nodes }, enabled: true,
-    } });
+    });
     await loadWorkflows(); editWorkflow(saved); notice = "Starter recipe added. Replace its placeholders, then save.";
   }
   async function removeWorkflow(workflow: Workflow) {
-    await invoke("delete_workflow", { id: workflow.id }); await loadWorkflows(); await refreshLauncher();
+    await ipc.deleteWorkflow(workflow.id); await loadWorkflows(); await refreshLauncher();
   }
   async function runWorkflow(id: string) {
-    try { await invoke("run_workflow", { workflowId: id, input: null, triggerKind: "studio" }); await hide(); }
+    try { await ipc.runWorkflow(id, null, "studio"); await hide(); }
     catch (reason) { error = message(reason, "Could not run workflow."); }
   }
-  async function exportWorkflow(id: string) { transferJson = await invoke("export_workflow", { id }); notice = "Portable workflow JSON is ready to copy."; }
+  async function exportWorkflow(id: string) { transferJson = await ipc.exportWorkflow(id); notice = "Portable workflow JSON is ready to copy."; }
   async function importWorkflow() {
     try {
       // An imported workflow always lands with zero capabilities, whatever the
       // file claims. Open it so the user can review the blocks it wants to run
       // before deciding to grant anything.
-      const result = await invoke<ImportedWorkflow>("import_workflow", { json: transferJson });
+      const result = await ipc.importWorkflow(transferJson);
       await loadWorkflows();
       await editWorkflow(result.workflow);
       notice = result.requested.length
@@ -409,20 +413,17 @@
   }
   async function saveCapture() {
     try {
-      await invoke("create_capture", { capture: {
+      await ipc.createCapture({
         captureType, content: captureText, sourceApp: null, projectId: captureProject || null,
         categoryId: captureCategory || null,
         tags: captureTags.split(",").map((tag) => tag.trim()).filter(Boolean),
-      } });
+      });
       captureText = ""; captureTags = ""; notice = "Captured without breaking your flow."; await loadCaptures();
     } catch (reason) { error = message(reason, "Could not save capture."); }
   }
   async function createCaptureCategory() {
     try {
-      const category = await invoke<CaptureCategory>("create_capture_category", {
-        name: newCategoryName,
-        color: newCategoryColor,
-      });
+      const category = await ipc.createCaptureCategory(newCategoryName, newCategoryColor);
       await loadCaptureCategories();
       captureCategory = category.id;
       newCategoryName = "";
@@ -432,14 +433,14 @@
   }
   async function createCaptureProject() {
     try {
-      const project = await invoke<Project>("save_project", { project: {
+      const project = await ipc.saveProject({
         id: null,
         name: newCaptureProjectName,
         description: "",
         color: newCaptureProjectColor,
         rootPath: newCaptureProjectPath || null,
         workflowId: null,
-      } });
+      });
       await loadProjects();
       captureProject = project.id;
       newCaptureProjectName = "";
@@ -448,47 +449,47 @@
       notice = `${project.name} created and selected.`;
     } catch (reason) { error = message(reason, "Could not create project."); }
   }
-  async function deleteCapture(id: number) { await invoke("delete_capture", { id }); await loadCaptures(); }
+  async function deleteCapture(id: number) { await ipc.deleteCapture(id); await loadCaptures(); }
   async function saveProject() {
     try {
-      await invoke("save_project", { project: {
+      await ipc.saveProject({
         id: null, name: projectName, description: "", color: "#78b9e8",
         rootPath: projectPath || null, workflowId: projectWorkflow || null,
-      } });
+      });
       projectName = ""; projectPath = ""; projectWorkflow = ""; notice = "Project mode created."; await loadProjects();
     } catch (reason) { error = message(reason, "Could not save project."); }
   }
   async function launchProject(project: Project) {
     if (project.workflowId) { await runWorkflow(project.workflowId); return; }
     if (project.rootPath) {
-      const saved = await invoke<Workflow>("save_workflow", { workflow: {
+      const saved = await ipc.saveWorkflow({
         id: null, name: `${project.name} mode`, description: `Open ${project.name}`, icon: "P", keywords: ["project"],
         definition: { version: 1, nodes: [makeNode("open", "Open project", { target: project.rootPath })] }, enabled: true,
-      } });
-      await invoke("save_project", { project: { ...project, workflowId: saved.id } });
+      });
+      await ipc.saveProject({ ...project, rootPath: project.rootPath ?? null, workflowId: saved.id });
       await runWorkflow(saved.id);
     }
   }
-  async function removeProject(id: string) { await invoke("delete_project", { id }); await loadProjects(); }
+  async function removeProject(id: string) { await ipc.deleteProject(id); await loadProjects(); }
   async function saveSettings() {
     try {
-      await invoke("save_settings", { dailyGoalMin: settings.dailyGoalMin, favoriteThreshold: settings.favoriteThreshold });
-      await invoke("set_launcher_shortcut", { shortcut: launcherShortcut });
+      await ipc.saveSettings(settings.dailyGoalMin, settings.favoriteThreshold);
+      await ipc.setLauncherShortcut(launcherShortcut);
       notice = "Settings and launcher shortcut saved.";
     }
     catch (reason) { error = message(reason, "Could not save settings."); }
   }
   async function saveSecret() {
     try {
-      await invoke("set_secret", { key: secretName, value: secretValue });
+      await ipc.setSecret(secretName, secretValue);
       secretValue = ""; notice = `Secret “${secretName}” stored in the operating-system credential vault.`;
     } catch (reason) { error = message(reason, "Could not store secret."); }
   }
   async function selectTheme(theme: Theme) {
-    await invoke("set_active_theme", { id: theme.id }); activeTheme = theme; applyTheme(theme); notice = `${theme.name} applied.`;
+    await ipc.setActiveTheme(theme.id); activeTheme = theme; applyTheme(theme); notice = `${theme.name} applied.`;
   }
   async function applyActiveTheme() {
-    try { const theme = await invoke<Theme>("get_active_theme"); activeTheme = theme; applyTheme(theme); } catch { /* first migration may still be starting */ }
+    try { const theme = await ipc.getActiveTheme(); activeTheme = theme; applyTheme(theme); } catch { /* first migration may still be starting */ }
   }
   function applyTheme(theme: Theme) {
     const tokens = parseJson<Record<string, string>>(theme.tokens, {});
@@ -497,29 +498,30 @@
   }
   async function installManifest() {
     try {
-      await invoke("install_extension_manifest", { manifestJson, developerMode });
-      extensions = await invoke("list_extensions"); manifestJson = ""; notice = "Extension manifest installed. Review and grant its permissions before use.";
+      await ipc.installExtensionManifest(manifestJson, developerMode);
+      extensions = await ipc.listExtensions(); manifestJson = ""; notice = "Extension manifest installed. Review and grant its permissions before use.";
       await refreshLauncher();
     } catch (reason) { error = message(reason, "Could not install extension."); }
   }
   async function installBundle() {
     try {
-      await invoke("install_extension_bundle", { bundlePath: extensionPath, developerMode });
-      extensions = await invoke("list_extensions"); extensionPath = ""; notice = "Extension bundle installed. Review and grant its declared permissions.";
+      await ipc.installExtensionBundle(extensionPath, developerMode);
+      extensions = await ipc.listExtensions(); extensionPath = ""; notice = "Extension bundle installed. Review and grant its declared permissions.";
       await refreshLauncher();
     } catch (reason) { error = message(reason, "Could not install extension bundle."); }
   }
   async function grantAll(extension: ExtensionRecord) {
     const manifest = parseJson<{ permissions?: string[] }>(extension.manifest, {});
-    await invoke("grant_extension_permissions", { id: extension.id, permissions: manifest.permissions ?? [] });
+    await ipc.grantExtensionPermissions(extension.id, manifest.permissions ?? []);
     notice = `Permissions granted to ${extension.name}.`;
   }
-  async function removeExtension(id: string) { await invoke("uninstall_extension", { id }); extensions = await invoke("list_extensions"); await refreshLauncher(); }
+  async function removeExtension(id: string) { await ipc.uninstallExtension(id); extensions = await ipc.listExtensions(); await refreshLauncher(); }
   async function stopActive() {
-    if (workflowRun?.status === "running") await invoke("cancel_workflow");
-    else if (routine) await invoke(routine.isTracking ? "stop_learning" : "cancel_routine");
+    if (workflowRun?.status === "running") await ipc.cancelWorkflow();
+    else if (routine?.isTracking) await ipc.stopLearning();
+    else if (routine) await ipc.cancelRoutine();
   }
-  async function hide() { try { await invoke("hide_overlay"); } catch { /* browser preview */ } }
+  async function hide() { try { await ipc.hideOverlay(); } catch { /* browser preview */ } }
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   const duration = (seconds: number) => { const min = Math.round(seconds / 60); return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`; };
