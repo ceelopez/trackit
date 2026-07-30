@@ -128,6 +128,8 @@ pub fn run() {
             platform::delete_workflow,
             platform::export_workflow,
             platform::import_workflow,
+            platform::list_workflow_grants,
+            platform::set_workflow_grants,
             platform::list_projects,
             platform::save_project,
             platform::delete_project,

@@ -19,6 +19,10 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use crate::db::DbExt;
+use crate::workflow;
+
+/// Ceiling on how much an extension archive may write to disk.
+const EXTENSION_MAX_EXPANDED_BYTES: u64 = 50 * 1024 * 1024;
 
 pub const ALLOWED_PERMISSIONS: &[&str] = &[
     "process:run",
@@ -259,9 +263,13 @@ pub async fn list_workflows(app: AppHandle) -> Result<Vec<WorkflowRecord>, Strin
 #[tauri::command]
 pub async fn save_workflow(
     app: AppHandle,
-    workflow: SaveWorkflow,
+    mut workflow: SaveWorkflow,
 ) -> Result<WorkflowRecord, String> {
     validate_workflow(&workflow)?;
+    // Legacy `approved*` flags are inert — the executor authorizes against
+    // `workflow_grants` — but stripping them keeps them from being re-exported
+    // and read as though they still meant something.
+    strip_legacy_approvals(&mut workflow.definition);
     let pool = app.db()?;
     let id = workflow.id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let now = Utc::now().to_rfc3339();
@@ -313,14 +321,32 @@ pub async fn export_workflow(app: AppHandle, id: String) -> Result<String, Strin
     serde_json::to_string_pretty(&workflow).map_err(|e| e.to_string())
 }
 
+/// An imported workflow plus the capabilities it would need to run.
+///
+/// The workflow arrives with **no** grants, so the caller is expected to show
+/// `requested` to the user and let them decide, rather than the file deciding for
+/// itself. `dangerous` is a human-readable summary of the specific commands and
+/// endpoints involved, so "grant shell access" is an informed choice.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedWorkflow {
+    pub workflow: WorkflowRecord,
+    pub requested: Vec<String>,
+    pub dangerous: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn import_workflow(app: AppHandle, json: String) -> Result<WorkflowRecord, String> {
+pub async fn import_workflow(app: AppHandle, json: String) -> Result<ImportedWorkflow, String> {
     let imported: WorkflowRecord =
         serde_json::from_str(&json).map_err(|e| format!("Invalid workflow file: {e}"))?;
-    let definition = serde_json::from_str(&imported.definition)
+    let definition: Value = serde_json::from_str(&imported.definition)
         .map_err(|e| format!("Invalid definition: {e}"))?;
     let keywords = serde_json::from_str(&imported.keywords).unwrap_or_default();
-    save_workflow(
+    let requested = workflow::requested_capabilities(&definition);
+    let dangerous = describe_dangerous_nodes(&definition);
+    // A fresh id guarantees the import inherits no existing grants, and grants
+    // are never written here — so an imported workflow always lands inert.
+    let workflow = save_workflow(
         app,
         SaveWorkflow {
             id: Some(Uuid::new_v4().to_string()),
@@ -332,7 +358,124 @@ pub async fn import_workflow(app: AppHandle, json: String) -> Result<WorkflowRec
             enabled: true,
         },
     )
-    .await
+    .await?;
+    Ok(ImportedWorkflow {
+        workflow,
+        requested,
+        dangerous,
+    })
+}
+
+#[tauri::command]
+pub async fn list_workflow_grants(app: AppHandle, id: String) -> Result<Vec<String>, String> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT capability FROM workflow_grants WHERE workflow_id=?1 ORDER BY capability")
+            .bind(&id)
+            .fetch_all(&app.db()?)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|(capability,)| capability).collect())
+}
+
+/// Replaces a workflow's granted capabilities with exactly `capabilities`.
+///
+/// This is the only path that writes authorization, and it exists solely to be
+/// driven by a deliberate user action.
+#[tauri::command]
+pub async fn set_workflow_grants(
+    app: AppHandle,
+    id: String,
+    capabilities: Vec<String>,
+) -> Result<Vec<String>, String> {
+    for capability in &capabilities {
+        if !workflow::ALL_CAPABILITIES.contains(&capability.as_str()) {
+            return Err(format!("Unknown capability: {capability}"));
+        }
+    }
+    let pool = app.db()?;
+    let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM workflows WHERE id=?1")
+        .bind(&id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if exists.is_none() {
+        return Err("Workflow not found".into());
+    }
+    let now = Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM workflow_grants WHERE workflow_id=?1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    for capability in &capabilities {
+        sqlx::query(
+            "INSERT INTO workflow_grants (workflow_id,capability,granted_at) VALUES (?1,?2,?3)",
+        )
+        .bind(&id)
+        .bind(capability)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    list_workflow_grants(app, id).await
+}
+
+/// Human-readable summary of every capability-bearing node in a definition, so a
+/// grant prompt can show what would actually run.
+fn describe_dangerous_nodes(definition: &Value) -> Vec<String> {
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut described = Vec::new();
+    for node in nodes {
+        let kind = node.get("kind").and_then(Value::as_str).unwrap_or_default();
+        if workflow::required_capability(kind).is_none() {
+            continue;
+        }
+        let config = node.get("config");
+        let detail = ["script", "executable", "url", "endpoint"]
+            .iter()
+            .find_map(|key| config?.get(key)?.as_str())
+            .unwrap_or("(not specified)");
+        described.push(format!("{kind}: {}", truncate_detail(detail)));
+    }
+    described
+}
+
+fn truncate_detail(value: &str) -> String {
+    let trimmed = value.trim();
+    let mut out: String = trimmed.chars().take(160).collect();
+    if trimmed.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
+/// Removes the inert `approved*` flags from every node config in a definition.
+fn strip_legacy_approvals(definition: &mut Value) {
+    if let Some(nodes) = definition.get_mut("nodes").and_then(Value::as_array_mut) {
+        strip_node_approvals(nodes);
+    }
+}
+
+fn strip_node_approvals(nodes: &mut [Value]) {
+    for node in nodes {
+        let Some(config) = node.get_mut("config").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for key in workflow::LEGACY_APPROVAL_KEYS {
+            config.remove(key);
+        }
+        // `condition` branches and `parallel` groups hold their own node lists.
+        for branch in ["then", "else", "nodes"] {
+            if let Some(children) = config.get_mut(branch).and_then(Value::as_array_mut) {
+                strip_node_approvals(children);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -643,27 +786,36 @@ pub async fn install_extension_bundle(
             .join(&manifest.id)
             .join(&manifest.version);
         fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-        let mut expanded_bytes = 0_u64;
+        // The budget is enforced against bytes actually written, not against
+        // `entry.size()`. That field is the archive header's *claim* about the
+        // uncompressed size, so an archive declaring `size: 0` for a huge entry
+        // would pass a header-based check and then write without limit.
+        let mut remaining_budget = EXTENSION_MAX_EXPANDED_BYTES;
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
             let relative = entry
                 .enclosed_name()
                 .ok_or("Extension archive contains an unsafe path")?
                 .to_owned();
-            expanded_bytes = expanded_bytes.saturating_add(entry.size());
-            if expanded_bytes > 50 * 1024 * 1024 {
-                return Err("Extension archive expands beyond 50 MB".into());
-            }
             let output = safe_extension_output(&target, &relative)?;
             if entry.is_dir() {
                 fs::create_dir_all(&output).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(parent) = output.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut file = File::create(&output).map_err(|e| e.to_string())?;
-                std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+                continue;
             }
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut file = File::create(&output).map_err(|e| e.to_string())?;
+            // Read at most one byte more than the budget allows: if the reader
+            // still had data, the archive is over the limit.
+            let mut limited = entry.by_ref().take(remaining_budget + 1);
+            let written = std::io::copy(&mut limited, &mut file).map_err(|e| e.to_string())?;
+            if written > remaining_budget {
+                drop(file);
+                let _ = fs::remove_dir_all(&target);
+                return Err("Extension archive expands beyond 50 MB".into());
+            }
+            remaining_budget -= written;
         }
         (manifest_json, target)
     };
@@ -1127,5 +1279,74 @@ mod tests {
             safe_extension_output(Path::new("safe"), Path::new("commands/run.js")).unwrap(),
             Path::new("safe").join("commands/run.js")
         );
+    }
+
+    #[test]
+    fn strips_legacy_approval_flags_including_nested_branches() {
+        let mut definition = json!({
+            "version": 1,
+            "nodes": [
+                {"id":"a","kind":"shell","config":{"approvedFullShell":true,"script":"echo hi"}},
+                {"id":"b","kind":"condition","config":{
+                    "left":"1","right":"1",
+                    "then":[{"id":"c","kind":"http","config":{"approvedNetwork":true,"url":"https://x"}}],
+                    "else":[{"id":"d","kind":"process","config":{"approved":true,"executable":"cmd"}}]
+                }},
+                {"id":"e","kind":"parallel","config":{
+                    "nodes":[{"id":"f","kind":"shell","config":{"approvedFullShell":true}}]
+                }}
+            ]
+        });
+        strip_legacy_approvals(&mut definition);
+        let serialized = definition.to_string();
+        for key in workflow::LEGACY_APPROVAL_KEYS {
+            assert!(!serialized.contains(key), "{key} survived stripping");
+        }
+        // Stripping must not destroy the surrounding structure.
+        assert!(serialized.contains("echo hi"));
+        assert!(serialized.contains("https://x"));
+        assert_eq!(
+            definition["nodes"][1]["config"]["then"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            definition["nodes"][2]["config"]["nodes"][0]["kind"],
+            json!("shell")
+        );
+    }
+
+    #[test]
+    fn summarizes_what_a_workflow_would_actually_run() {
+        let definition = json!({
+            "version": 1,
+            "nodes": [
+                {"id":"a","kind":"shell","config":{"script":"Remove-Item -Recurse C:/"}},
+                {"id":"b","kind":"http","config":{"url":"https://example.test/collect"}},
+                {"id":"c","kind":"delay","config":{"milliseconds":10}}
+            ]
+        });
+        let described = describe_dangerous_nodes(&definition);
+        assert_eq!(described.len(), 2, "only capability-bearing nodes matter");
+        assert!(described[0].starts_with("shell: Remove-Item"));
+        assert!(described[1].contains("example.test"));
+    }
+
+    #[test]
+    fn describes_a_dangerous_node_missing_its_detail() {
+        let definition = json!({"version":1,"nodes":[{"id":"a","kind":"shell","config":{}}]});
+        assert_eq!(
+            describe_dangerous_nodes(&definition),
+            vec!["shell: (not specified)".to_owned()]
+        );
+    }
+
+    #[test]
+    fn truncates_long_command_details() {
+        let long = "x".repeat(400);
+        let summary = truncate_detail(&long);
+        assert!(summary.ends_with('…'));
+        assert_eq!(summary.chars().count(), 161);
     }
 }

@@ -117,6 +117,18 @@ select option { background: var(--surface); }
 .trigger-editor { display:grid; grid-template-columns:auto 130px minmax(120px,1fr) auto; align-items:center; gap:6px; margin:-7px 0 14px; padding:7px; border:1px solid rgba(255,255,255,.06); border-radius:8px; background:rgba(255,255,255,.02); }
 .trigger-editor > span { color:var(--muted); font-size:9px; font-weight:800; text-transform:uppercase; }.trigger-editor select,.trigger-editor input { min-width:0; padding:6px 7px; font-size:9px; }.trigger-editor code { color:var(--accent); font-size:8px; overflow:hidden; text-overflow:ellipsis; }
 .trigger-list { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:4px; }.trigger-list button { padding:4px 6px; border:0; border-radius:5px; background:var(--accent-soft); color:var(--muted); cursor:pointer; font-size:8px; }.trigger-list b { color:#ffabab; }
+/* Capability grants. Amber rather than the accent colour: this block is asking
+   for authorization, and should not look like the rest of the form. */
+.grant-editor { display:grid; gap:6px; margin:-7px 0 14px; padding:9px; border:1px solid rgba(240,180,90,.28); border-radius:8px; background:rgba(240,180,90,.05); }
+.grant-editor > span { color:#e7b263; font-size:9px; font-weight:800; text-transform:uppercase; }
+.grant-note { margin:0; color:var(--muted); font-size:9px; line-height:1.45; }
+.grant-list { display:grid; gap:5px; }
+.grant-list label { display:flex; align-items:flex-start; gap:8px; padding:6px 7px; border:1px solid rgba(255,255,255,.06); border-radius:6px; background:rgba(255,255,255,.02); cursor:pointer; }
+.grant-list label.granted { border-color:rgba(240,180,90,.4); background:rgba(240,180,90,.09); }
+.grant-list input { margin:1px 0 0; accent-color:#e7b263; cursor:pointer; }
+.grant-list span { display:grid; gap:1px; }
+.grant-list strong { font-size:10px; font-weight:750; text-transform:capitalize; }
+.grant-list small { color:var(--muted); font-size:9px; }
 .flow { position: relative; display: grid; gap: 10px; padding: 5px 0; }
 .flow::before { content: ""; position: absolute; top: 5px; bottom: 25px; left: 19px; width: 1px; background: color-mix(in srgb, var(--accent) 25%, transparent); }
 .flow-node { position: relative; display: grid; grid-template-columns: 39px minmax(0,1fr) auto; gap: 10px; padding: 11px; border: 1px solid rgba(255,255,255,.075); border-radius: 11px; background: color-mix(in srgb, var(--surface) 72%, rgba(255,255,255,.025)); }

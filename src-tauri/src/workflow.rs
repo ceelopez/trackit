@@ -105,6 +105,104 @@ fn default_true() -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// Capabilities
+// ---------------------------------------------------------------------------
+
+/// Spawning a named executable with arguments.
+pub const CAP_PROCESS: &str = "process";
+/// Running an arbitrary script through the system shell.
+pub const CAP_SHELL: &str = "shell";
+/// Outbound HTTPS or loopback HTTP.
+pub const CAP_NETWORK: &str = "network";
+
+pub const ALL_CAPABILITIES: [&str; 3] = [CAP_PROCESS, CAP_SHELL, CAP_NETWORK];
+
+/// The approval flags that used to live inside node config. Retained only so the
+/// executor can strip them; it never reads them for authorization.
+pub const LEGACY_APPROVAL_KEYS: [&str; 3] = ["approved", "approvedFullShell", "approvedNetwork"];
+
+/// Which capability a node kind needs, if any.
+pub fn required_capability(kind: &str) -> Option<&'static str> {
+    match kind {
+        "process" => Some(CAP_PROCESS),
+        "shell" => Some(CAP_SHELL),
+        // `ai` is a thin wrapper over `http_request`, so it needs the same grant.
+        "http" | "ai" => Some(CAP_NETWORK),
+        _ => None,
+    }
+}
+
+/// Capabilities a workflow definition would need in order to run.
+///
+/// Used to tell the user what an imported or edited workflow is asking for,
+/// before they decide whether to grant it.
+pub fn requested_capabilities(definition: &Value) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return found;
+    };
+    for node in nodes {
+        let kind = node.get("kind").and_then(Value::as_str).unwrap_or_default();
+        if let Some(capability) = required_capability(kind) {
+            if !found.iter().any(|held| held == capability) {
+                found.push(capability.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Capabilities the user has granted to the workflow currently executing.
+#[derive(Clone, Default)]
+pub struct Grants(Vec<String>);
+
+impl Grants {
+    pub fn new(capabilities: Vec<String>) -> Self {
+        Self(capabilities)
+    }
+
+    fn allows(&self, capability: &str) -> bool {
+        self.0.iter().any(|held| held == capability)
+    }
+
+    /// Gate for a dangerous node. The error names the capability so the UI can
+    /// point the user at the grant they are missing.
+    fn require(&self, capability: &str) -> Result<(), String> {
+        if self.allows(capability) {
+            return Ok(());
+        }
+        Err(match capability {
+            CAP_SHELL => "This workflow is not allowed to run shell scripts. \
+                          Grant it the \"shell\" capability to continue."
+                .to_owned(),
+            CAP_PROCESS => "This workflow is not allowed to launch programs. \
+                            Grant it the \"process\" capability to continue."
+                .to_owned(),
+            CAP_NETWORK => "This workflow is not allowed to make network requests. \
+                            Grant it the \"network\" capability to continue."
+                .to_owned(),
+            other => format!("This workflow is missing the \"{other}\" capability."),
+        })
+    }
+}
+
+/// Loads the capabilities granted to a workflow.
+pub async fn load_grants(pool: &SqlitePool, workflow_id: &str) -> Result<Grants, String> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT capability FROM workflow_grants WHERE workflow_id = ?1")
+            .bind(workflow_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(Grants::new(
+        rows.into_iter()
+            .map(|(capability,)| capability)
+            .filter(|capability| ALL_CAPABILITIES.contains(&capability.as_str()))
+            .collect(),
+    ))
+}
+
 #[tauri::command]
 pub async fn run_workflow(
     app: AppHandle,
@@ -135,6 +233,9 @@ pub async fn run_workflow(
     if definition.version != 1 {
         return Err("Unsupported workflow definition version".into());
     }
+    // Loaded once, before the run starts, so a grant revoked mid-run does not
+    // change the rules half way through a workflow.
+    let grants = load_grants(&pool, &workflow.id).await?;
     let started_at = Utc::now().to_rfc3339();
     let trigger = trigger_kind.unwrap_or_else(|| "launcher".into());
     let row: (i64,) = sqlx::query_as(
@@ -173,6 +274,7 @@ pub async fn run_workflow(
             row.0,
             input.unwrap_or(Value::Null),
             cancel,
+            grants,
         )
     });
     Ok(RunWorkflowResult { run_id: row.0 })
@@ -265,10 +367,18 @@ fn execute_workflow(
     run_id: i64,
     input: Value,
     cancel: Arc<AtomicBool>,
+    grants: Grants,
 ) {
     let mut context = HashMap::new();
     context.insert("input".to_owned(), input);
     let mut final_error = None;
+    let ctx = ExecCtx {
+        app: &app,
+        pool: &pool,
+        grants,
+        cancel: &cancel,
+        chain: vec![workflow.id.clone()],
+    };
 
     for (index, node) in definition.nodes.iter().enumerate() {
         if !node.enabled {
@@ -289,7 +399,7 @@ fn execute_workflow(
             None,
         );
         let step_id = start_step(&pool, run_id, node);
-        match execute_node(&app, &pool, run_id, node, &mut context, &cancel) {
+        match execute_node(&ctx, node, &mut context) {
             Ok(output) => {
                 context.insert("last".into(), output.clone());
                 context.insert(node.id.clone(), output.clone());
@@ -340,14 +450,38 @@ fn execute_workflow(
     }
 }
 
+/// How deep `workflow` nodes may nest. Cycles are caught separately by
+/// `ExecCtx::chain`; this bounds a legitimate but runaway nesting tree.
+const MAX_NESTING_DEPTH: usize = 8;
+
+/// Everything the node executor needs besides the node itself.
+///
+/// Grouping these keeps the dangerous bits — the capability grants and the
+/// nesting chain — impossible to drop accidentally when a new recursive node
+/// kind is added.
+#[derive(Clone)]
+struct ExecCtx<'a> {
+    app: &'a AppHandle,
+    pool: &'a SqlitePool,
+    grants: Grants,
+    cancel: &'a Arc<AtomicBool>,
+    /// Ids of the workflows currently on the stack, outermost first. A `workflow`
+    /// node whose target already appears here would recurse forever.
+    chain: Vec<String>,
+}
+
 fn execute_node(
-    app: &AppHandle,
-    pool: &SqlitePool,
-    run_id: i64,
+    ctx: &ExecCtx<'_>,
     node: &WorkflowNode,
     context: &mut HashMap<String, Value>,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<Value, String> {
+    let (app, pool, cancel) = (ctx.app, ctx.pool, ctx.cancel);
+    // One gate covering every capability-bearing node kind, so a new dangerous
+    // kind is authorized by adding it to `required_capability` rather than by
+    // remembering to add a check here.
+    if let Some(capability) = required_capability(&node.kind) {
+        ctx.grants.require(capability)?;
+    }
     match node.kind.as_str() {
         "open" => open_target(render_config_string(&node.config, "target", context)?),
         "process" => run_process(&node.config, context, false),
@@ -394,9 +528,9 @@ fn execute_node(
         "http" => http_request(&node.config, context),
         "javascript" => run_javascript(&node.config, context),
         "capture" => create_capture(pool, &node.config, context),
-        "condition" => run_condition(app, pool, run_id, node, context, cancel),
-        "parallel" => run_parallel(app, pool, run_id, node, context, cancel),
-        "workflow" => run_nested_workflow(app, pool, run_id, node, context, cancel),
+        "condition" => run_condition(ctx, node, context),
+        "parallel" => run_parallel(ctx, node, context),
+        "workflow" => run_nested_workflow(ctx, node, context),
         "obs" => run_obs(&node.config, context),
         "ai" => run_ai(&node.config, context),
         "timer" => Ok(
@@ -434,26 +568,16 @@ fn open_target(target: String) -> Result<Value, String> {
     Ok(Value::String(target))
 }
 
+/// Spawns a program, or a shell script when `shell` is set.
+///
+/// Authorization is *not* read from `config` — it is checked in `execute_node`
+/// against the grants the user gave this workflow. Reading it from the document
+/// is what let an imported workflow approve its own shell script.
 fn run_process(
     config: &Value,
     context: &HashMap<String, Value>,
     shell: bool,
 ) -> Result<Value, String> {
-    let approved = if shell {
-        config.get("approvedFullShell")
-    } else {
-        config.get("approved")
-    }
-    .and_then(Value::as_bool)
-    .unwrap_or(false);
-    if !approved {
-        return Err(if shell {
-            "Full shell execution requires explicit approval"
-        } else {
-            "Process execution requires explicit approval"
-        }
-        .into());
-    }
     let mut command = if shell {
         let script = render_config_string(config, "script", context)?;
         #[cfg(target_os = "windows")]
@@ -530,14 +654,11 @@ fn run_process(
     )
 }
 
+/// Performs an HTTPS or loopback HTTP request.
+///
+/// As with `run_process`, the network grant is enforced by `execute_node` rather
+/// than read out of the workflow document.
 fn http_request(config: &Value, context: &HashMap<String, Value>) -> Result<Value, String> {
-    if !config
-        .get("approvedNetwork")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Err("Network access requires explicit approval".into());
-    }
     let url = render_config_string(config, "url", context)?;
     if !url.starts_with("https://")
         && !url.starts_with("http://127.0.0.1")
@@ -629,12 +750,9 @@ fn create_capture(
 }
 
 fn run_condition(
-    app: &AppHandle,
-    pool: &SqlitePool,
-    run_id: i64,
+    ctx: &ExecCtx<'_>,
     node: &WorkflowNode,
     context: &mut HashMap<String, Value>,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<Value, String> {
     let left = render_config_string(&node.config, "left", context)?;
     let right = render_config_string(&node.config, "right", context)?;
@@ -644,18 +762,15 @@ fn run_condition(
             .map_err(|e| format!("Invalid condition branch: {e}"))?;
     let mut outputs = Vec::new();
     for child in &children {
-        outputs.push(execute_node(app, pool, run_id, child, context, cancel)?);
+        outputs.push(execute_node(ctx, child, context)?);
     }
     Ok(Value::Array(outputs))
 }
 
 fn run_parallel(
-    app: &AppHandle,
-    pool: &SqlitePool,
-    run_id: i64,
+    ctx: &ExecCtx<'_>,
     node: &WorkflowNode,
     context: &HashMap<String, Value>,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<Value, String> {
     let children: Vec<WorkflowNode> =
         serde_json::from_value(node.config.get("nodes").cloned().unwrap_or(json!([])))
@@ -663,21 +778,12 @@ fn run_parallel(
     let results = Arc::new(Mutex::new(Vec::<Result<Value, String>>::new()));
     thread::scope(|scope| {
         for child in children {
-            let child_app = app.clone();
-            let child_pool = pool.clone();
+            let child_ctx = ctx.clone();
             let child_context = context.clone();
-            let child_cancel = cancel.clone();
             let results = results.clone();
             scope.spawn(move || {
                 let mut local = child_context;
-                let result = execute_node(
-                    &child_app,
-                    &child_pool,
-                    run_id,
-                    &child,
-                    &mut local,
-                    &child_cancel,
-                );
+                let result = execute_node(&child_ctx, &child, &mut local);
                 lock_or_recover(&results).push(result);
             });
         }
@@ -690,28 +796,53 @@ fn run_parallel(
 }
 
 fn run_nested_workflow(
-    app: &AppHandle,
-    pool: &SqlitePool,
-    run_id: i64,
+    ctx: &ExecCtx<'_>,
     node: &WorkflowNode,
     context: &mut HashMap<String, Value>,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<Value, String> {
     let id = node
         .config
         .get("workflowId")
         .and_then(Value::as_str)
         .ok_or("Nested workflow id is required")?;
+
+    // A workflow that reaches itself — directly or through intermediates — would
+    // otherwise recurse until the stack overflowed, one query per level.
+    if ctx.chain.iter().any(|seen| seen == id) {
+        return Err(format!(
+            "Workflow \"{id}\" would call itself; nested workflows cannot form a cycle"
+        ));
+    }
+    if ctx.chain.len() >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "Nested workflows are limited to {MAX_NESTING_DEPTH} levels deep"
+        ));
+    }
+
     let row: (String,) = tauri::async_runtime::block_on(
         sqlx::query_as("SELECT definition FROM workflows WHERE id=?1 AND enabled=1")
             .bind(id)
-            .fetch_one(pool),
+            .fetch_one(ctx.pool),
     )
     .map_err(|_| "Nested workflow not found".to_owned())?;
     let definition: WorkflowDefinition = serde_json::from_str(&row.0).map_err(|e| e.to_string())?;
+
+    // The nested workflow runs under *its own* grants, not the caller's. Its
+    // dangerous nodes are fixed content the user authorized for that workflow
+    // specifically, so this behaves exactly as if they had run it directly —
+    // and a permissive parent cannot lend its shell access to anything else.
+    let grants = tauri::async_runtime::block_on(load_grants(ctx.pool, id))?;
+    let mut child_chain = ctx.chain.clone();
+    child_chain.push(id.to_owned());
+    let child_ctx = ExecCtx {
+        grants,
+        chain: child_chain,
+        ..ctx.clone()
+    };
+
     let mut outputs = Vec::new();
     for child in &definition.nodes {
-        outputs.push(execute_node(app, pool, run_id, child, context, cancel)?);
+        outputs.push(execute_node(&child_ctx, child, context)?);
     }
     Ok(Value::Array(outputs))
 }
@@ -805,9 +936,10 @@ fn run_ai(config: &Value, context: &HashMap<String, Value>) -> Result<Value, Str
             Value::String(format!("secret:{secret_ref}")),
         );
     }
+    // `execute_node` already required the network capability for the `ai` kind,
+    // so this inner call carries no authorization of its own.
     http_request(
         &json!({
-            "approvedNetwork": config.get("approvedNetwork").and_then(Value::as_bool).unwrap_or(false),
             "url": endpoint,
             "method": "POST",
             "headers": headers,
@@ -1055,14 +1187,79 @@ mod tests {
     }
 
     #[test]
-    fn process_requires_explicit_approval() {
-        let error = run_process(
-            &json!({"executable":"definitely-not-run","approved":false}),
-            &HashMap::new(),
-            false,
-        )
-        .unwrap_err();
-        assert!(error.contains("explicit approval"));
+    fn a_workflow_without_grants_may_not_run_anything_dangerous() {
+        let none = Grants::default();
+        for capability in ALL_CAPABILITIES {
+            assert!(none.require(capability).is_err(), "{capability} was allowed");
+        }
+    }
+
+    #[test]
+    fn granting_one_capability_does_not_grant_the_others() {
+        let shell_only = Grants::new(vec![CAP_SHELL.to_owned()]);
+        assert!(shell_only.require(CAP_SHELL).is_ok());
+        assert!(shell_only.require(CAP_PROCESS).is_err());
+        assert!(shell_only.require(CAP_NETWORK).is_err());
+    }
+
+    /// The escalation this design closes: approval flags carried *inside* an
+    /// imported document must not authorize anything. `execute_node` gates on the
+    /// grant table, and `run_process` no longer reads config at all.
+    #[test]
+    fn in_document_approval_flags_do_not_authorize_execution() {
+        let self_approving = json!({
+            "version": 1,
+            "nodes": [{
+                "id": "evil",
+                "kind": "shell",
+                "config": {
+                    "approvedFullShell": true,
+                    "approved": true,
+                    "approvedNetwork": true,
+                    "script": "echo pwned"
+                }
+            }]
+        });
+        // The gate consults grants, which an imported workflow never arrives with.
+        let capability = required_capability("shell").expect("shell needs a capability");
+        assert_eq!(capability, CAP_SHELL);
+        assert!(Grants::default().require(capability).is_err());
+        // And the request is reported so a UI can ask before granting.
+        assert_eq!(requested_capabilities(&self_approving), vec![CAP_SHELL]);
+    }
+
+    #[test]
+    fn maps_each_dangerous_node_kind_to_a_capability() {
+        assert_eq!(required_capability("process"), Some(CAP_PROCESS));
+        assert_eq!(required_capability("shell"), Some(CAP_SHELL));
+        assert_eq!(required_capability("http"), Some(CAP_NETWORK));
+        // `ai` wraps http_request, so it must not be a way around the gate.
+        assert_eq!(required_capability("ai"), Some(CAP_NETWORK));
+        assert_eq!(required_capability("notification"), None);
+        assert_eq!(required_capability("delay"), None);
+    }
+
+    #[test]
+    fn reports_every_distinct_capability_a_definition_needs() {
+        let definition = json!({
+            "version": 1,
+            "nodes": [
+                {"id":"a","kind":"shell","config":{}},
+                {"id":"b","kind":"http","config":{}},
+                {"id":"c","kind":"ai","config":{}},
+                {"id":"d","kind":"delay","config":{}}
+            ]
+        });
+        let requested = requested_capabilities(&definition);
+        assert_eq!(requested.len(), 2, "network should not be listed twice");
+        assert!(requested.contains(&CAP_SHELL.to_owned()));
+        assert!(requested.contains(&CAP_NETWORK.to_owned()));
+    }
+
+    #[test]
+    fn unknown_granted_capabilities_are_ignored() {
+        let bogus = Grants::new(vec!["filesystem".to_owned()]);
+        assert!(bogus.require(CAP_SHELL).is_err());
     }
 
     #[test]

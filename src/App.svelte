@@ -7,7 +7,8 @@
   import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
   import {
     fuzzyScore, parseJson,
-    type Capture, type CaptureCategory, type CreativeReview, type ExtensionRecord, type LauncherCommand,
+    type Capture, type CaptureCategory, type CreativeReview, type ExtensionRecord,
+    type ImportedWorkflow, type LauncherCommand,
     type Project, type Theme, type Workflow, type WorkflowNode,
   } from "./lib/platform";
 
@@ -20,22 +21,31 @@
   interface ActiveContext { app: string; title: string; workingDirectory: string; }
   interface CommandInput { name: string; title?: string; type?: string; required?: boolean; default?: unknown; }
 
+  // Mirrors `workflow::required_capability` in src-tauri/src/workflow.rs. The
+  // backend is authoritative — this only drives what the grant UI offers.
+  const CAPABILITY_BY_KIND: Record<string, string> = { process: "process", shell: "shell", http: "network", ai: "network" };
+  const CAPABILITY_COPY: Record<string, string> = {
+    process: "Launch programs on your computer",
+    shell: "Run shell scripts with your full account access",
+    network: "Send and receive data over the network",
+  };
+
   const blocks = [
     { kind: "open", label: "Open app, file, or URL", icon: "↗", config: { target: "" } },
-    { kind: "process", label: "Run executable", icon: "›_", config: { executable: "", args: [], cwd: "", timeoutMs: 30000, approved: false } },
-    { kind: "shell", label: "Run shell script", icon: "$", config: { script: "", cwd: "", timeoutMs: 30000, approvedFullShell: false } },
+    { kind: "process", label: "Run executable", icon: "›_", config: { executable: "", args: [], cwd: "", timeoutMs: 30000 } },
+    { kind: "shell", label: "Run shell script", icon: "$", config: { script: "", cwd: "", timeoutMs: 30000 } },
     { kind: "clipboard.read", label: "Read clipboard", icon: "C", config: {} },
     { kind: "clipboard.write", label: "Write clipboard", icon: "C", config: { text: "${last}" } },
     { kind: "notification", label: "Show notification", icon: "N", config: { title: "Trackit", body: "${last}" } },
     { kind: "capture", label: "Save to capture inbox", icon: "+", config: { captureType: "text", content: "${last}" } },
     { kind: "delay", label: "Wait", icon: "…", config: { milliseconds: 1000 } },
-    { kind: "http", label: "HTTP request / webhook", icon: "H", config: { url: "https://", method: "GET", headers: {}, approvedNetwork: false } },
+    { kind: "http", label: "HTTP request / webhook", icon: "H", config: { url: "https://", method: "GET", headers: {} } },
     { kind: "javascript", label: "Transform with JavaScript", icon: "JS", config: { code: "return trackitInput.last;" } },
     { kind: "condition", label: "Condition", icon: "?", config: { left: "${last}", right: "", then: [], else: [] } },
     { kind: "parallel", label: "Parallel group", icon: "∥", config: { nodes: [] } },
     { kind: "workflow", label: "Run another workflow", icon: "W", config: { workflowId: "" } },
     { kind: "obs", label: "Control OBS", icon: "O", config: { url: "ws://127.0.0.1:4455", requestType: "StartRecord", requestData: {} } },
-    { kind: "ai", label: "AI transformation", icon: "AI", config: { endpoint: "http://localhost:11434/api/generate", model: "", prompt: "${last}", approvedNetwork: false } },
+    { kind: "ai", label: "AI transformation", icon: "AI", config: { endpoint: "http://localhost:11434/api/generate", model: "", prompt: "${last}" } },
   ];
   const starterRecipes = [
     {
@@ -51,7 +61,7 @@
       name: "Developer workspace", description: "Open a repository and start its development command.", icon: "D",
       nodes: [
         makeNode("open", "Open repository", { target: "Choose your repository folder" }),
-        makeNode("process", "Start development server", { executable: "pnpm", args: ["dev"], cwd: "Choose your repository folder", timeoutMs: 30000, approved: false }),
+        makeNode("process", "Start development server", { executable: "pnpm", args: ["dev"], cwd: "Choose your repository folder", timeoutMs: 30000 }),
       ],
     },
     {
@@ -111,6 +121,10 @@
   let workflowContexts = $state("");
   let workflowNodes = $state<WorkflowNode[]>([]);
   let workflowTriggers = $state<WorkflowTrigger[]>([]);
+  /** Capabilities the user has granted the workflow being edited. */
+  let workflowGrants = $state<string[]>([]);
+  /** What the edited workflow's blocks would need in order to run. */
+  let requestedCapabilities = $derived([...new Set(workflowNodes.map((node) => CAPABILITY_BY_KIND[node.kind]).filter((cap): cap is string => Boolean(cap)))]);
   let triggerKind = $state("schedule");
   let triggerValue = $state("300");
   let addBlockOpen = $state(false);
@@ -274,7 +288,7 @@
   async function loadCaptures() { captures = await invoke("list_captures", { limit: 50 }); }
   async function loadCaptureCategories() { captureCategories = await invoke("list_capture_categories"); }
   function newWorkflow() {
-    editingId = ""; workflowName = ""; workflowDescription = ""; workflowIcon = "W"; workflowKeywords = ""; workflowShortcut = ""; workflowContexts = ""; workflowNodes = []; workflowTriggers = []; transferJson = "";
+    editingId = ""; workflowName = ""; workflowDescription = ""; workflowIcon = "W"; workflowKeywords = ""; workflowShortcut = ""; workflowContexts = ""; workflowNodes = []; workflowTriggers = []; transferJson = ""; workflowGrants = [];
   }
   async function editWorkflow(workflow: Workflow) {
     const definition = parseJson<{ version: number; nodes: WorkflowNode[] }>(workflow.definition, { version: 1, nodes: [] });
@@ -282,7 +296,21 @@
     workflowKeywords = parseJson<string[]>(workflow.keywords, []).join(", "); workflowNodes = definition.nodes; workflowShortcut = "";
     const command = commands.find((item) => item.id === `workflow.${workflow.id}`);
     workflowContexts = parseJson<Array<{ apps?: string[] }>>(command?.contextRule ?? "[]", [])[0]?.apps?.join(", ") ?? "";
-    workflowTriggers = await invoke("list_workflow_triggers", { workflowId: workflow.id });
+    [workflowTriggers, workflowGrants] = await Promise.all([
+      invoke<WorkflowTrigger[]>("list_workflow_triggers", { workflowId: workflow.id }),
+      invoke<string[]>("list_workflow_grants", { id: workflow.id }),
+    ]);
+  }
+  /** Grants are authorization, so this is only ever driven by a direct click. */
+  async function toggleGrant(capability: string) {
+    if (!editingId) { error = "Save the workflow before granting it capabilities."; return; }
+    const next = workflowGrants.includes(capability)
+      ? workflowGrants.filter((held) => held !== capability)
+      : [...workflowGrants, capability];
+    try {
+      workflowGrants = await invoke<string[]>("set_workflow_grants", { id: editingId, capabilities: next });
+      notice = next.includes(capability) ? `Granted: ${CAPABILITY_COPY[capability] ?? capability}.` : "Capability revoked.";
+    } catch (reason) { error = message(reason, "Could not change capabilities."); }
   }
   function addBlock(template: typeof blocks[number]) {
     workflowNodes = [...workflowNodes, makeNode(template.kind, template.label, structuredClone(template.config))];
@@ -367,8 +395,17 @@
   }
   async function exportWorkflow(id: string) { transferJson = await invoke("export_workflow", { id }); notice = "Portable workflow JSON is ready to copy."; }
   async function importWorkflow() {
-    try { await invoke("import_workflow", { json: transferJson }); await loadWorkflows(); notice = "Workflow imported."; }
-    catch (reason) { error = message(reason, "Could not import workflow."); }
+    try {
+      // An imported workflow always lands with zero capabilities, whatever the
+      // file claims. Open it so the user can review the blocks it wants to run
+      // before deciding to grant anything.
+      const result = await invoke<ImportedWorkflow>("import_workflow", { json: transferJson });
+      await loadWorkflows();
+      await editWorkflow(result.workflow);
+      notice = result.requested.length
+        ? `Imported without permissions. It wants to: ${result.dangerous.join("; ")}. Review the blocks, then grant only what you trust.`
+        : "Workflow imported.";
+    } catch (reason) { error = message(reason, "Could not import workflow."); }
   }
   async function saveCapture() {
     try {
@@ -575,6 +612,26 @@
                 <div class="button-row"><button class="secondary" onclick={() => runWorkflow(editingId || "")} disabled={!editingId}>Run</button><button class="primary" onclick={saveWorkflow}>Save workflow</button></div>
               </div>
               <div class="workflow-options"><input bind:value={workflowKeywords} placeholder="Keywords: edit, youtube, launch" /><input bind:value={workflowShortcut} placeholder="Shortcut, e.g. Ctrl+Alt+E" /><input class="context-input" bind:value={workflowContexts} placeholder="Only in apps: Code, Premiere, OBS" /></div>
+              {#if requestedCapabilities.length}
+                <div class="grant-editor">
+                  <span>Permissions</span>
+                  <p class="grant-note">This workflow contains blocks that need your permission. Nothing runs until you allow it.</p>
+                  <div class="grant-list">
+                    {#each requestedCapabilities as capability}
+                      <label class:granted={workflowGrants.includes(capability)}>
+                        <input
+                          type="checkbox"
+                          checked={workflowGrants.includes(capability)}
+                          disabled={!editingId}
+                          onchange={() => toggleGrant(capability)}
+                        />
+                        <span><strong>{capability}</strong><small>{CAPABILITY_COPY[capability] ?? capability}</small></span>
+                      </label>
+                    {/each}
+                  </div>
+                  {#if !editingId}<p class="grant-note">Save the workflow first to grant permissions.</p>{/if}
+                </div>
+              {/if}
               <div class="trigger-editor">
                 <span>Triggers</span>
                 <select bind:value={triggerKind}><option value="schedule">Every N seconds</option><option value="watch">Watched folder</option><option value="deep-link">Deep link</option></select>

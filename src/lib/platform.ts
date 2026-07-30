@@ -35,6 +35,21 @@ export interface Workflow {
   updatedAt: string;
 }
 
+/**
+ * Result of importing a workflow file.
+ *
+ * The workflow is saved with **no** granted capabilities regardless of what the
+ * file contains — `requested` and `dangerous` exist so the user can be shown
+ * what it wants to do before granting anything.
+ */
+export interface ImportedWorkflow {
+  workflow: Workflow;
+  /** Capability names the definition would need: "process", "shell", "network". */
+  requested: string[];
+  /** Human-readable summary of each dangerous block, e.g. `shell: echo hi`. */
+  dangerous: string[];
+}
+
 export interface Project {
   id: string;
   name: string;
