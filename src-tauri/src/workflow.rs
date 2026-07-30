@@ -1,8 +1,11 @@
 //! Versioned workflow executor and live workflow HUD state.
 //!
-//! User-authored workflows are trusted local documents, but dangerous blocks
-//! still carry explicit approval flags. Extension commands are handled
-//! separately and may only invoke permission-granted host capabilities.
+//! A workflow document is untrusted input — it can be imported from a file — so
+//! dangerous blocks (`process`, `shell`, `http`, `ai`) are gated by capability
+//! grants held *outside* the document, in the `workflow_grants` table, and only
+//! ever written by a deliberate user action. `execute_node` performs that check
+//! once, up front, so adding a dangerous node kind means registering it in
+//! [`required_capability`] rather than remembering to add a check.
 
 use std::{
     collections::HashMap,
@@ -269,12 +272,14 @@ pub async fn run_workflow(
         execute_workflow(
             worker_app,
             pool,
-            workflow,
-            definition,
-            row.0,
-            input.unwrap_or(Value::Null),
-            cancel,
-            grants,
+            WorkflowJob {
+                workflow,
+                definition,
+                run_id: row.0,
+                input: input.unwrap_or(Value::Null),
+                cancel,
+                grants,
+            },
         )
     });
     Ok(RunWorkflowResult { run_id: row.0 })
@@ -303,9 +308,9 @@ impl Drop for WorkflowGuard {
         // Only a still-"running" slot for this run means the worker died before
         // finishing. `finish_run` intentionally retains a "failed" state so the
         // widget can offer Retry, and that must not be clobbered here.
-        let wedged = guard
-            .as_ref()
-            .is_some_and(|active| active.state.run_id == self.run_id && active.state.status == "running");
+        let wedged = guard.as_ref().is_some_and(|active| {
+            active.state.run_id == self.run_id && active.state.status == "running"
+        });
         if !wedged {
             return;
         }
@@ -359,16 +364,25 @@ pub async fn retry_workflow(app: AppHandle, run_id: i64) -> Result<RunWorkflowRe
     run_workflow(app.clone(), row.0, None, Some("retry".into())).await
 }
 
-fn execute_workflow(
-    app: AppHandle,
-    pool: SqlitePool,
+/// Everything a workflow worker is handed at launch.
+struct WorkflowJob {
     workflow: StoredWorkflow,
     definition: WorkflowDefinition,
     run_id: i64,
     input: Value,
     cancel: Arc<AtomicBool>,
     grants: Grants,
-) {
+}
+
+fn execute_workflow(app: AppHandle, pool: SqlitePool, job: WorkflowJob) {
+    let WorkflowJob {
+        workflow,
+        definition,
+        run_id,
+        input,
+        cancel,
+        grants,
+    } = job;
     let mut context = HashMap::new();
     context.insert("input".to_owned(), input);
     let mut final_error = None;
@@ -379,6 +393,7 @@ fn execute_workflow(
         cancel: &cancel,
         chain: vec![workflow.id.clone()],
     };
+    let total = definition.nodes.len();
 
     for (index, node) in definition.nodes.iter().enumerate() {
         if !node.enabled {
@@ -388,45 +403,25 @@ fn execute_workflow(
             finish_run(&app, &pool, run_id, "cancelled", Some("Cancelled by user"));
             return;
         }
-        update_state(
-            &app,
+        let step = StepRef {
             run_id,
-            &workflow,
+            workflow: &workflow,
             node,
             index,
-            definition.nodes.len(),
-            "Running",
-            None,
-        );
+            total,
+        };
+        update_state(&app, step, "Running", None);
         let step_id = start_step(&pool, run_id, node);
         match execute_node(&ctx, node, &mut context) {
             Ok(output) => {
                 context.insert("last".into(), output.clone());
                 context.insert(node.id.clone(), output.clone());
                 finish_step(&pool, step_id, "completed", Some(&output), None);
-                update_state(
-                    &app,
-                    run_id,
-                    &workflow,
-                    node,
-                    index,
-                    definition.nodes.len(),
-                    &display_output(&output),
-                    None,
-                );
+                update_state(&app, step, &display_output(&output), None);
             }
             Err(error) => {
                 finish_step(&pool, step_id, "failed", None, Some(&error));
-                update_state(
-                    &app,
-                    run_id,
-                    &workflow,
-                    node,
-                    index,
-                    definition.nodes.len(),
-                    "Step failed",
-                    Some(&error),
-                );
+                update_state(&app, step, "Step failed", Some(&error));
                 if !node.continue_on_error {
                     final_error = Some(error);
                     break;
@@ -723,7 +718,7 @@ fn run_javascript(config: &Value, context: &HashMap<String, Value>) -> Result<Va
     let output: String = context
         .with(|ctx| ctx.eval(script))
         .map_err(|e| format!("JavaScript failed: {e}"))?;
-    serde_json::from_str(&output).or_else(|_| Ok(Value::String(output)))
+    serde_json::from_str(&output).or(Ok(Value::String(output)))
 }
 
 fn create_capture(
@@ -983,24 +978,15 @@ fn finish_step(
     );
 }
 
-fn update_state(
-    app: &AppHandle,
-    run_id: i64,
-    workflow: &StoredWorkflow,
-    node: &WorkflowNode,
-    index: usize,
-    total: usize,
-    message: &str,
-    error: Option<&str>,
-) {
+fn update_state(app: &AppHandle, step: StepRef<'_>, message: &str, error: Option<&str>) {
     let next = WorkflowState {
-        run_id,
-        workflow_id: workflow.id.clone(),
-        workflow_name: workflow.name.clone(),
+        run_id: step.run_id,
+        workflow_id: step.workflow.id.clone(),
+        workflow_name: step.workflow.name.clone(),
         status: if error.is_some() { "failed" } else { "running" }.into(),
-        current_step: node_label(node),
-        current_index: index,
-        step_count: total,
+        current_step: node_label(step.node),
+        current_index: step.index,
+        step_count: step.total,
         last_message: message.into(),
         error: error.map(redact),
     };
@@ -1014,12 +1000,22 @@ fn update_state(
             let _ = tauri::async_runtime::block_on(
                 sqlx::query("UPDATE workflow_runs SET current_step=?1 WHERE id=?2")
                     .bind(&next.current_step)
-                    .bind(run_id)
+                    .bind(step.run_id)
                     .execute(&pool),
             );
         }
     }
     let _ = app.emit(WORKFLOW_EVENT, next);
+}
+
+/// Identifies the step a state update refers to.
+#[derive(Clone, Copy)]
+struct StepRef<'a> {
+    run_id: i64,
+    workflow: &'a StoredWorkflow,
+    node: &'a WorkflowNode,
+    index: usize,
+    total: usize,
 }
 
 fn finish_run(app: &AppHandle, pool: &SqlitePool, run_id: i64, status: &str, error: Option<&str>) {
@@ -1190,7 +1186,10 @@ mod tests {
     fn a_workflow_without_grants_may_not_run_anything_dangerous() {
         let none = Grants::default();
         for capability in ALL_CAPABILITIES {
-            assert!(none.require(capability).is_err(), "{capability} was allowed");
+            assert!(
+                none.require(capability).is_err(),
+                "{capability} was allowed"
+            );
         }
     }
 

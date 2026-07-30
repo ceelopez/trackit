@@ -9,6 +9,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check:ipc": "node scripts/check-ipc.mjs",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "verify": "pnpm check && pnpm check:ipc && pnpm test && pnpm lint:rust",
+    "lint:rust": "cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
     "tauri": "tauri"
   },
   "license": "MIT",

@@ -218,8 +218,7 @@ pub async fn cancel_routine(app: AppHandle) -> Result<bool, String> {
 /// Stops an open-ended learning session, recording it as completed.
 #[tauri::command]
 pub async fn stop_learning(app: AppHandle) -> Result<(), String> {
-    let task = timer::detach_active(&app, Some(true))?
-        .ok_or("No activity is running")?;
+    let task = timer::detach_active(&app, Some(true))?.ok_or("No activity is running")?;
     timer::persist_finish(&app, task).await;
     Ok(())
 }

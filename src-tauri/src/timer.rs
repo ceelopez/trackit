@@ -298,7 +298,10 @@ impl Drop for RoutineGuard {
         if !clear_state(&self.app, self.routine_id) {
             return;
         }
-        eprintln!("trackit: routine {} worker exited unexpectedly", self.routine_id);
+        eprintln!(
+            "trackit: routine {} worker exited unexpectedly",
+            self.routine_id
+        );
         set_tray_tooltip(&self.app, IDLE_TOOLTIP);
         hide_timer_window(&self.app);
         let _ = self.app.emit(CANCELLED_EVENT, ());
@@ -990,7 +993,14 @@ mod tests {
     }
 
     fn tick(duration: i64, elapsed: i64, away: i64, is_break: bool, signals: Signals) -> Tick {
-        evaluate(duration, elapsed, away, is_break, signals, AWAY_THRESHOLD_SEC)
+        evaluate(
+            duration,
+            elapsed,
+            away,
+            is_break,
+            signals,
+            AWAY_THRESHOLD_SEC,
+        )
     }
 
     #[test]
@@ -1118,7 +1128,8 @@ mod tests {
 
     #[test]
     fn clamps_an_out_of_range_phase_index() {
-        let plan = SessionPlan::new(vec![phase("focus", FOCUS), phase("short_break", 300)]).unwrap();
+        let plan =
+            SessionPlan::new(vec![phase("focus", FOCUS), phase("short_break", 300)]).unwrap();
         assert_eq!(plan.phase_at(99).phase_type, "short_break");
         let snapshot = state_for(1, "focus", &plan, 99, 0, 0);
         assert_eq!(snapshot.phase_index, 1);

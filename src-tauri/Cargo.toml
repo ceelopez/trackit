@@ -4,6 +4,10 @@ version = "0.1.0"
 description = "System-wide hotkey overlay for launching activities, starting with a Pomodoro timer."
 authors = ["Trackit"]
 edition = "2021"
+# `workflow::truncate` uses `str::floor_char_boundary`, stable since 1.91.
+# Without this declared, an older toolchain fails with a confusing error rather
+# than "package requires rustc 1.91".
+rust-version = "1.91"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

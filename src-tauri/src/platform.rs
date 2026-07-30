@@ -368,12 +368,13 @@ pub async fn import_workflow(app: AppHandle, json: String) -> Result<ImportedWor
 
 #[tauri::command]
 pub async fn list_workflow_grants(app: AppHandle, id: String) -> Result<Vec<String>, String> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT capability FROM workflow_grants WHERE workflow_id=?1 ORDER BY capability")
-            .bind(&id)
-            .fetch_all(&app.db()?)
-            .await
-            .map_err(|e| e.to_string())?;
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT capability FROM workflow_grants WHERE workflow_id=?1 ORDER BY capability",
+    )
+    .bind(&id)
+    .fetch_all(&app.db()?)
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(rows.into_iter().map(|(capability,)| capability).collect())
 }
 
@@ -898,7 +899,7 @@ pub async fn run_extension_command(
     let output: String = context
         .with(|ctx| ctx.eval(script))
         .map_err(|e| format!("Extension failed: {e}"))?;
-    serde_json::from_str(&output).or_else(|_| Ok(Value::String(output)))
+    serde_json::from_str(&output).or(Ok(Value::String(output)))
 }
 
 #[tauri::command]
