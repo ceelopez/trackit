@@ -12,6 +12,8 @@ export interface RoutineState {
   phaseTotalSec: number;
   totalSec: number;
   canSkipPhase: boolean;
+  isTracking: boolean;
+  elapsedSec: number;
 }
 
 const { subscribe, set } = writable<RoutineState | null>(null);
@@ -23,6 +25,10 @@ let unlisteners: UnlistenFn[] = [];
 export async function initTimerStore() {
   if (started) return;
   started = true;
+  if (!("__TAURI_INTERNALS__" in window)) {
+    set(null);
+    return;
+  }
   try {
     set(await invoke<RoutineState | null>("get_routine_state"));
   } catch {

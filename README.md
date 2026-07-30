@@ -1,101 +1,97 @@
 # Trackit
 
-A system-wide hotkey utility that surfaces an overlay command bar to launch
-**guided routines** — Focus, Relax, and Meditation — and logs each session
-without disrupting your workflow.
+**One hotkey. Your entire creative setup.**
 
-Built with **Tauri v2** (Rust backend) + **Svelte 5** (overlay UI).
+Trackit is a local-first workflow command center for creators and developers.
+Its always-ready launcher can start routines, open project contexts, execute
+safe scripts, transform clipboard content, capture ideas, control OBS, call
+webhooks or AI providers, and compose those actions into reusable workflows.
 
-## How it works
+Built with Tauri v2, Rust, Svelte 5, and SQLite.
 
-1. **Trigger** — press the global hotkey (`Alt+Shift+Space` on Windows/Linux,
-   `Cmd+Shift+Space` on macOS).
-2. **Overlay** — a frameless, always-on-top command bar appears centered over
-   your current windows, auto-focused.
-3. **Choose** — pick a routine (Focus / Relax / Meditation), then a duration or
-   round count. ↑/↓ to navigate, Enter to choose, Esc to go back / dismiss.
-4. **Run** — the overlay hides and the routine runs in the background. A small,
-   always-on-top **timer widget** appears bottom-right showing the current
-   phase and live countdown. Dismissing the overlay or widget does **not**
-   stop the routine.
-5. **Complete** — a native notification fires at each phase boundary and at the
-   end; the widget auto-hides when the routine ends.
+## What is included
 
-### Routines
+- Database-driven fuzzy command launcher
+- Visual Workflow Studio with ordered, conditional, parallel, and nested blocks
+- Safe executable arguments, explicitly approved full-shell blocks, timeouts,
+  output limits, and redacted run logs
+- Restricted, memory- and time-limited QuickJS transformations
+- Clipboard, notification, capture, HTTP, AI, OBS, delay, open, and process blocks
+- Launcher, global-shortcut, schedule, watched-folder, and deep-link triggers
+- Project Modes for launching complete creative or development contexts
+- Universal Capture Inbox associated with projects and tags
+- Foreground-app contextual command decks
+- Live workflow HUD with progress, cancellation, errors, and retry
+- Creative Review with workflow receipts, focus history, and recent ideas
+- OS credential-vault secrets referenced by name rather than stored in SQLite
+- Token-based themes
+- Portable workflow JSON import/export
+- Local `.trackit-extension` bundles with schema validation, permission review,
+  safe extraction, path confinement, and a restricted handler runtime
+- Existing Focus, Learning, Relax, Meditation, and Timer routines
 
-| Routine | What it does |
-|---|---|
-| **Focus** | 2–4 rounds of 25-minute focus blocks with automatic 5-min short breaks and a 15-min long break after the final round (a structured Pomodoro). |
-| **Relax** | A single timed restorative break (5–30 min). |
-| **Meditation** | A single quiet timed block (5–20 min). |
+## Workflow blocks
 
-Breaks can be **skipped** from the widget or overlay while running. Any routine
-can be **ended** early (logged as `cancelled`).
+Workflow definitions are versioned JSON documents shared by the editor, engine,
+and export format. A block may reference previous output with `${last}`, named
+step output with `${step-id}`, or command input with `${input.field}`.
 
-A system-tray icon shows the current phase + remaining time and offers quick
-actions: Toggle overlay, Show Timer, End Routine, Quit. The timer widget is
-draggable and dismissible.
+Dangerous capabilities default off:
+
+- `process` requires `"approved": true`
+- `shell` requires `"approvedFullShell": true`
+- external HTTP and AI require `"approvedNetwork": true`
+- HTTP is HTTPS-only except for loopback services
+- OBS is restricted to `localhost` / `127.0.0.1`
+- API keys and OBS passwords use `secret-name` references from the OS vault
+
+Each run and step is logged locally with completion, cancellation, failure,
+bounded output, and a redacted error.
+
+## Extensions
+
+See [`sdk/README.md`](sdk/README.md), [`sdk/trackit.d.ts`](sdk/trackit.d.ts),
+and [`sdk/manifest.schema.json`](sdk/manifest.schema.json).
+
+An extension can be a live Developer Mode directory or a ZIP renamed to
+`.trackit-extension`. Every declared permission begins revoked. The v1
+JavaScript handler defines `run(input)` and executes without DOM, Node.js,
+filesystem, process, environment, network, or clipboard globals.
 
 ## Development
 
 ```bash
-pnpm install        # install JS deps
-pnpm tauri dev      # run the app (hot-reloads frontend)
-pnpm check          # type-check the Svelte frontend
-cargo test          # run Rust unit tests
-pnpm tauri build    # produce a production bundle
+pnpm install
+pnpm tauri dev
+pnpm check
+cargo test --manifest-path src-tauri/Cargo.toml
+pnpm tauri build
 ```
 
-### Requirements
-
-- [Node.js](https://nodejs.org/) + pnpm
-- [Rust](https://www.rust-lang.org/tools/install) (stable)
-- Platform build tools: MSVC Build Tools + WebView2 (Windows),
-  Xcode CLT (macOS), webkit2gtk etc. (Linux). See the
-  [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
-
-> **Dev DB reset:** the schema is managed by `sqlx` migrations with integrity
-> checks. If you edit a migration after it has been applied, the app will refuse
-> to start (`migration … was previously applied but has been modified`). During
-> development, just delete the dev DB (`…/com.trackit.app/trackit.db`) so
-> migrations re-apply cleanly.
+The browser-only Vite preview supplies a small read-only command set for visual
+development. Native workflows and persistence require the Tauri runtime.
 
 ## Architecture
 
+```text
+src/
+  App.svelte                 launcher and management surfaces
+  TimerWidget.svelte         routine/workflow HUD
+  lib/platform.ts            public frontend records and fuzzy ranking
+  lib/timerStore.ts          native routine events
+  lib/workflowStore.ts       workflow lifecycle events
+
+src-tauri/src/
+  platform.rs                commands, workflows, projects, captures,
+                             extensions, themes, shortcuts, review, secrets
+  workflow.rs                safe workflow engine and action executors
+  triggers.rs                schedules, folder watches, and deep links
+  shortcuts.rs               runtime registration and conflict recovery
+  context.rs                 foreground-app context capture
+  timer.rs                   native routines and open-ended tracking
+  db.rs                      SQLite connection, history, and migrations
+  tray.rs                    tray and window management
 ```
-src/                 Svelte UI (overlay + timer widget)
-  App.svelte           command-bar overlay: routine picker + options
-  TimerWidget.svelte   small routine-phase widget window (?view=timer)
-  lib/commands.ts      routine command registry + start helpers
-  lib/timerStore.ts    reactive view over backend routine events
-src-tauri/           Rust backend
-  src/db.rs            SQLite pool + routines/routine_phases schema (sqlx)
-  src/timer.rs         multi-phase routine engine (dedicated thread)
-  src/tray.rs          system tray + overlay/timer window management
-  src/commands.rs      IPC commands (start_focus/relax/meditation, skip, …)
-  src/lib.rs           wiring: hotkey, plugins, window events
-  migrations/          SQL migrations (routines + phases tables)
-```
 
-Both windows are served from a single page (`index.html`); the timer widget
-loads `index.html?view=timer` and `main.ts` mounts a different root component.
-The engine broadcasts `tick`/`completed`/`cancelled` events to all windows, so
-the overlay and widget stay in sync for free.
-
-### Session logging
-
-Routines and their phases are stored in a local SQLite database
-(`trackit.db`, in the OS app-config dir):
-
-- `routines` — one row per run: `routine_type`, `planned_duration_sec`,
-  `start_time`, `end_time`, `status` (`running` / `completed` / `cancelled`).
-- `routine_phases` — one row per phase: `routine_id`, `phase_index`,
-  `phase_type`, `planned_duration_sec`, `actual_duration_sec`, `start_time`,
-  `end_time`, `status` (`pending` / `running` / `completed` / `skipped` /
-  `cancelled`).
-
-## Roadmap (v2+)
-
-Per the PRD: custom durations, additional behaviors (Quick Note, Water Tracker,
-Webhook Triggers), fuzzy command matching, and an activity dashboard with
-CSV/JSON export.
+All core features work offline. Hosted marketplace and encrypted account sync
+remain intentionally outside this local-first release.

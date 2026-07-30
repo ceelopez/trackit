@@ -2,37 +2,59 @@
   import { onDestroy, onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
+  import { destroyWorkflowStore, initWorkflowStore, workflowStore } from "./lib/workflowStore";
 
-  let active = $derived($timerStore);
-  let progress = $derived(active ? Math.min(1, Math.max(0, (active.phaseTotalSec - active.remainingSec) / active.phaseTotalSec)) : 0);
-  onMount(() => initTimerStore());
-  onDestroy(() => destroyTimerStore());
+  let routine = $derived($timerStore);
+  let workflow = $derived($workflowStore);
+  let progress = $derived(workflow
+    ? Math.min(1, (workflow.currentIndex + (workflow.status === "completed" ? 1 : 0)) / Math.max(1, workflow.stepCount))
+    : routine && !routine.isTracking ? Math.min(1, Math.max(0, (routine.phaseTotalSec - routine.remainingSec) / routine.phaseTotalSec)) : 0);
+  onMount(() => { initTimerStore(); initWorkflowStore(); });
+  onDestroy(() => { destroyTimerStore(); destroyWorkflowStore(); });
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
-  const title = (value: string) => value.replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   async function hide(event: MouseEvent) { event.stopPropagation(); await invoke("hide_timer_window"); }
   async function skip(event: MouseEvent) { event.stopPropagation(); await invoke("skip_break"); }
-  async function end(event: MouseEvent) { event.stopPropagation(); await invoke("cancel_routine"); }
+  async function end(event: MouseEvent) {
+    event.stopPropagation();
+    if (workflow?.status === "running") await invoke("cancel_workflow");
+    else if (routine) await invoke(routine.isTracking ? "stop_learning" : "cancel_routine");
+  }
+  async function retry(event: MouseEvent) {
+    event.stopPropagation();
+    if (workflow) await invoke("retry_workflow", { runId: workflow.runId });
+  }
 </script>
 
-<div class="widget" data-tauri-drag-region role="status" aria-label="Trackit routine timer">
+<div class:failed={workflow?.status === "failed"} class="widget" data-tauri-drag-region role="status" aria-label="Trackit live workflow status">
   <div class="content" data-tauri-drag-region>
-    <span class="icon" data-tauri-drag-region aria-hidden="true">{active?.routineType === "meditation" ? "◌" : active?.routineType === "relax" ? "☀" : "◉"}</span>
+    <span class="icon" data-tauri-drag-region>{workflow ? "W" : routine?.routineType === "learning" ? "L" : routine?.routineType === "timer" ? "T" : "◎"}</span>
     <div class="text" data-tauri-drag-region>
-      <div class="clock">{active ? clock(active.remainingSec) : "--:--"}</div>
-      <div class="label">{active ? `${title(active.phaseType)} · ${active.phaseIndex + 1}/${active.phaseCount}` : "No active routine"}</div>
+      {#if workflow}
+        <strong>{workflow.workflowName}</strong>
+        <span>{workflow.currentStep} · {workflow.currentIndex + 1}/{workflow.stepCount}</span>
+        <small class:error-text={workflow.status === "failed"}>{workflow.error ?? workflow.lastMessage}</small>
+      {:else if routine}
+        <strong>{clock(routine.isTracking ? routine.elapsedSec : routine.remainingSec)}</strong>
+        <span>{routine.isTracking ? "Learning · tracking" : `${title(routine.phaseType)} · ${routine.phaseIndex + 1}/${routine.phaseCount}`}</span>
+      {:else}
+        <strong>Trackit</strong><span>No active work</span>
+      {/if}
     </div>
   </div>
   <div class="actions">
-    {#if active?.canSkipPhase}<button type="button" onclick={skip}>Skip</button>{/if}
-    <button type="button" onclick={end}>End</button>
-    <button class="close" type="button" aria-label="Hide timer" onclick={hide}>×</button>
+    {#if routine?.canSkipPhase && !workflow}<button onclick={skip}>Skip</button>{/if}
+    {#if workflow?.status === "failed"}<button onclick={retry}>Retry</button>{/if}
+    {#if workflow?.status === "running" || routine}<button onclick={end}>{routine?.isTracking ? "Stop" : "Cancel"}</button>{/if}
+    <button class="close" aria-label="Hide status" onclick={hide}>×</button>
   </div>
-  <div class="bar" style={`width: ${progress * 100}%`}></div>
+  <div class="bar" style={`width:${progress * 100}%`}></div>
 </div>
 
 <style>
-  .widget { position:relative; width:244px; height:88px; display:flex; align-items:center; overflow:hidden; border:1px solid rgba(255,255,255,.1); border-radius:14px; background:rgba(20,22,28,.88); box-shadow:0 12px 40px rgba(0,0,0,.5); color:#e7e9ee; user-select:none; }
-  .content { display:flex; flex:1; align-items:center; gap:10px; padding-left:14px; }.icon { font-size:25px; }.clock { font-size:26px; font-weight:650; font-variant-numeric:tabular-nums; }.label { margin-top:1px; color:rgba(231,233,238,.55); font-size:11px; }
-  .actions { position:absolute; top:6px; right:7px; display:flex; align-items:center; gap:3px; }.actions button { border:0; border-radius:5px; background:transparent; color:rgba(231,233,238,.62); cursor:pointer; font:11px inherit; padding:3px 4px; }.actions button:hover { background:rgba(255,255,255,.12); color:#fff; }.actions .close { font-size:18px; line-height:1; padding:1px 4px; }
-  .bar { position:absolute; bottom:0; left:0; height:3px; background:linear-gradient(90deg,#63b3ed,#4299e1); transition:width .4s ease; }
+  .widget { position:relative; width:360px; height:116px; display:flex; align-items:center; overflow:hidden; border:1px solid rgba(130,174,230,.19); border-radius:16px; background:linear-gradient(145deg,rgba(13,17,26,.96),rgba(22,29,44,.95)); box-shadow:0 18px 55px rgba(0,0,0,.46); color:#e8eef9; user-select:none; }
+  .widget.failed { border-color:rgba(255,120,120,.28); }.content { display:flex; min-width:0; flex:1; align-items:center; gap:11px; padding:17px; }.icon { display:grid; width:35px; height:35px; flex:0 0 auto; place-items:center; border:1px solid rgba(130,174,230,.22); border-radius:10px; background:linear-gradient(145deg,#4f6e9d,#263650); color:#e8f2ff; font-weight:850; }
+  .text { min-width:0; display:grid; gap:3px; }.text strong { overflow:hidden; font-size:15px; text-overflow:ellipsis; white-space:nowrap; }.text span { color:#9aa9bf; font-size:10px; }.text small { max-width:235px; overflow:hidden; color:#78879e; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }.text small.error-text { color:#ff9e9e; }
+  .actions { position:absolute; top:7px; right:8px; display:flex; gap:3px; }.actions button { border:0; border-radius:5px; background:transparent; color:#91a0b7; cursor:pointer; font:9px inherit; padding:3px 5px; }.actions button:hover { background:rgba(255,255,255,.09); color:#fff; }.actions .close { font-size:17px; line-height:1; }
+  .bar { position:absolute; bottom:0; left:0; height:3px; background:linear-gradient(90deg,#71b7e8,#8579e2); transition:width .35s ease; }
 </style>

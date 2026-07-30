@@ -13,6 +13,7 @@
     "core:window:allow-set-size",
     "core:event:default",
     "notification:default",
+    "dialog:allow-open",
     "global-shortcut:default"
   ]
 }

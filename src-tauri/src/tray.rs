@@ -120,13 +120,13 @@ fn position_bottom_right(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor_size = monitor.size();
     let monitor_pos = monitor.position();
 
-    // outer_size() returns physical pixels. Fall back to converting the 244×88
+    // outer_size() returns physical pixels. Fall back to converting the 360×116
     // logical config size if the OS hasn't realized them yet.
     let (win_w, win_h) = match window.outer_size() {
         Ok(s) => (s.width as i32, s.height as i32),
         Err(_) => {
             let scale = window.scale_factor().unwrap_or(1.0);
-            let LogicalSize { width, height } = LogicalSize::new(244.0, 88.0);
+            let LogicalSize { width, height } = LogicalSize::new(360.0, 116.0);
             ((width * scale) as i32, (height * scale) as i32)
         }
     };
