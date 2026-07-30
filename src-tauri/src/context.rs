@@ -5,6 +5,8 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
+use crate::state::lock_or_recover;
+
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveContext {
@@ -19,16 +21,14 @@ pub struct ContextState(pub Mutex<ActiveContext>);
 pub fn refresh(app: &AppHandle) {
     let next = foreground_context();
     if let Some(state) = app.try_state::<ContextState>() {
-        if let Ok(mut current) = state.0.lock() {
-            *current = next;
-        }
+        *lock_or_recover(&state.0) = next;
     }
 }
 
 #[tauri::command]
 pub fn get_active_context(app: AppHandle) -> ActiveContext {
     app.try_state::<ContextState>()
-        .and_then(|state| state.0.lock().ok().map(|value| value.clone()))
+        .map(|state| lock_or_recover(&state.0).clone())
         .unwrap_or_default()
 }
 

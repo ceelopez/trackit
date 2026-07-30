@@ -9,6 +9,7 @@ mod context;
 mod db;
 mod platform;
 mod shortcuts;
+mod state;
 mod timer;
 mod tray;
 mod triggers;
@@ -16,8 +17,25 @@ mod workflow;
 
 use tauri::{Manager, WindowEvent};
 
+/// Makes worker-thread panics visible.
+///
+/// Routine and workflow workers run on detached threads, so a panic there is
+/// otherwise silent — the `Drop` guards clean up state but leave no trace of why.
+///
+/// Note that a release build on Windows is a GUI-subsystem binary with no
+/// attached console, so this reaches a terminal only in development. Routing it
+/// to a file would need a logging plugin.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("trackit: PANIC {info}");
+        previous(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -33,9 +51,24 @@ pub fn run() {
             // so the pool is ready when commands/timer need it. Block on the
             // async connect: setup runs once at launch.
             let handle = app.handle().clone();
-            let database =
-                tauri::async_runtime::block_on(async move { db::connect(&handle).await })
-                    .expect("failed to initialize database");
+            let database = tauri::async_runtime::block_on(async move {
+                let database = db::connect(&handle).await?;
+                // Close out anything left mid-flight by a crash or force-quit
+                // before the engine can observe it. Best-effort: a failure here
+                // leaves stale rows but the database is still perfectly usable,
+                // so it must not stop the app from launching.
+                match db::reconcile_orphans(&database.0).await {
+                    Ok(report) if !report.is_empty() => eprintln!(
+                        "trackit: reconciled {} routine(s), {} phase(s), {} session(s), \
+                         {} workflow run(s) left running",
+                        report.routines, report.phases, report.sessions, report.workflow_runs
+                    ),
+                    Err(error) => eprintln!("trackit: reconciliation failed: {error}"),
+                    _ => {}
+                }
+                Ok::<_, String>(database)
+            })
+            .expect("failed to initialize database");
             app.manage(database);
 
             // Build the tray (status indicator + menu). Failure here is fatal

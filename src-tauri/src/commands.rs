@@ -2,9 +2,11 @@
 
 use std::sync::atomic::Ordering;
 
+use sqlx::SqlitePool;
 use tauri::{AppHandle, State};
 
 use crate::db::{self, DbExt, NewPhase};
+use crate::state::lock_or_recover;
 use crate::timer::{self, AppState, RoutineState, RuntimePhase};
 use crate::tray;
 
@@ -84,7 +86,7 @@ pub async fn start_timer(
 
 #[tauri::command]
 pub async fn start_learning(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
-    if state.routine.lock().unwrap().is_some() || state.starting.swap(true, Ordering::SeqCst) {
+    if lock_or_recover(&state.routine).is_some() || state.starting.swap(true, Ordering::SeqCst) {
         return Err("A routine is already running".into());
     }
     let pool = match app.db() {
@@ -110,14 +112,37 @@ pub async fn start_learning(app: AppHandle, state: State<'_, AppState>) -> Resul
             return Err(error);
         }
     };
-    timer::start_tracker(
-        &app,
-        routine_id,
-        "learning".into(),
-        RuntimePhase::from(phases.into_iter().next().expect("learning phase")),
-    );
+    let first = phases
+        .into_iter()
+        .next()
+        .map(RuntimePhase::from)
+        .ok_or("learning phase missing");
+    let started = match first {
+        Ok(phase) => timer::start_tracker(&app, routine_id, "learning".into(), phase),
+        Err(error) => Err(error.to_owned()),
+    };
     state.starting.store(false, Ordering::SeqCst);
+    abandon_on_error(&pool, routine_id, started).await?;
     Ok(routine_id)
+}
+
+/// Closes out a routine row whose engine never started.
+///
+/// `insert_routine` has already committed by the time the engine is handed the
+/// phases, so a failure to start would otherwise leave a `'running'` row behind
+/// until the next launch's reconciliation pass swept it.
+async fn abandon_on_error(
+    pool: &SqlitePool,
+    routine_id: i64,
+    started: Result<(), String>,
+) -> Result<(), String> {
+    let Err(error) = started else {
+        return Ok(());
+    };
+    if let Err(cleanup) = db::finish_routine(pool, routine_id, "cancelled").await {
+        eprintln!("trackit: could not abandon routine {routine_id}: {cleanup}");
+    }
+    Err(error)
 }
 
 async fn start_single(
@@ -147,7 +172,7 @@ async fn start(
     kind: &str,
     phases: Vec<NewPhase<'_>>,
 ) -> Result<i64, String> {
-    if state.routine.lock().unwrap().is_some() || state.starting.swap(true, Ordering::SeqCst) {
+    if lock_or_recover(&state.routine).is_some() || state.starting.swap(true, Ordering::SeqCst) {
         return Err("A routine is already running".into());
     }
     let pool = match app.db() {
@@ -165,13 +190,14 @@ async fn start(
             return Err(error);
         }
     };
-    timer::start_routine(
+    let started = timer::start_routine(
         &app,
         routine_id,
         kind.to_owned(),
         stored_phases.into_iter().map(RuntimePhase::from).collect(),
     );
     state.starting.store(false, Ordering::SeqCst);
+    abandon_on_error(&pool, routine_id, started).await?;
     Ok(routine_id)
 }
 

@@ -41,8 +41,11 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id().as_ref() {
         "toggle" => toggle_overlay(app),
         "show-timer" => show_timer_window(app),
+        // `end_active`, not `cancel_routine`: an open-ended learning tracker has
+        // no planned end, so stopping it from here records it as completed rather
+        // than throwing the session away as cancelled.
         "cancel" => {
-            crate::timer::cancel_routine(app);
+            crate::timer::end_active(app);
         }
         "quit" => {
             app.exit(0);

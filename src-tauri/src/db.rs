@@ -162,19 +162,30 @@ pub async fn start_routine_phase(pool: &SqlitePool, id: i64) -> Result<(), Strin
     Ok(())
 }
 
-pub async fn finish_routine_phase(pool: &SqlitePool, id: i64, status: &str) -> Result<(), String> {
-    let end = Utc::now().to_rfc3339();
+/// Closes out a phase, crediting exactly `actual_duration_sec`.
+///
+/// The caller passes the credited time rather than letting SQL derive it from
+/// `julianday(end) - julianday(start_time)`. That derivation measured *wall*
+/// time, so suspending the machine mid-phase credited the sleep as focus and
+/// inflated the dashboard, period totals, and streak. The timer engine measures
+/// awake time on a monotonic clock (see `timer::PhaseClock`) and reports it here.
+pub async fn finish_routine_phase(
+    pool: &SqlitePool,
+    id: i64,
+    status: &str,
+    actual_duration_sec: i64,
+) -> Result<(), String> {
     sqlx::query(
-        "UPDATE routine_phases SET status = ?1, end_time = ?2, \
-         actual_duration_sec = CASE WHEN start_time IS NULL THEN 0 ELSE CAST((julianday(?2) - julianday(start_time)) * 86400 AS INTEGER) END \
-         WHERE id = ?3",
+        "UPDATE routine_phases SET status = ?1, end_time = ?2, actual_duration_sec = ?3 \
+         WHERE id = ?4",
     )
-        .bind(status)
-        .bind(end)
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
+    .bind(status)
+    .bind(Utc::now().to_rfc3339())
+    .bind(actual_duration_sec.max(0))
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -187,6 +198,98 @@ pub async fn finish_routine(pool: &SqlitePool, id: i64, status: &str) -> Result<
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// How many rows a `reconcile_orphans` pass closed out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub routines: u64,
+    pub phases: u64,
+    pub sessions: u64,
+    pub workflow_runs: u64,
+    pub workflow_steps: u64,
+}
+
+impl ReconcileReport {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Closes out rows left mid-flight by a crash, force-quit, or power loss.
+///
+/// Without this, a killed process leaves `status = 'running'` rows forever: they
+/// are excluded from every dashboard query (which all filter `status != 'running'`)
+/// and, for routines, they make the in-memory start guard disagree with the DB.
+///
+/// Interrupted work is credited **zero** seconds. The alternative — deriving
+/// elapsed time from `start_time` — would award a crash three days ago with three
+/// days of focus. Losing a few real minutes is the safe direction to err.
+///
+/// Idempotent: runs on every launch, and a second pass reports nothing.
+pub async fn reconcile_orphans(pool: &SqlitePool) -> Result<ReconcileReport, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    // Phases first: routines are the parent, and crediting 0 here is what keeps
+    // the interrupted routine out of the totals.
+    let phases = sqlx::query(
+        "UPDATE routine_phases SET status = 'interrupted', \
+         end_time = COALESCE(end_time, start_time), \
+         actual_duration_sec = COALESCE(actual_duration_sec, 0) \
+         WHERE status = 'running'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let routines = sqlx::query(
+        "UPDATE routines SET status = 'interrupted', \
+         end_time = COALESCE(end_time, start_time) WHERE status = 'running'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    // The legacy Pomodoro table is still read by dashboard/streak queries.
+    let sessions = sqlx::query(
+        "UPDATE sessions SET status = 'interrupted', \
+         end_time = COALESCE(end_time, start_time) WHERE status = 'running'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let workflow_steps = sqlx::query(
+        "UPDATE workflow_step_runs SET status = 'interrupted', \
+         ended_at = COALESCE(ended_at, started_at) WHERE status = 'running'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    let workflow_runs = sqlx::query(
+        "UPDATE workflow_runs SET status = 'interrupted', \
+         ended_at = COALESCE(ended_at, started_at), \
+         error = COALESCE(error, 'Trackit exited while this run was in progress') \
+         WHERE status = 'running'",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(ReconcileReport {
+        routines,
+        phases,
+        sessions,
+        workflow_runs,
+        workflow_steps,
+    })
 }
 
 /// Counts launches across new routines and the legacy Pomodoro sessions table.
@@ -324,6 +427,237 @@ async fn current_streak(pool: &SqlitePool, daily_goal_sec: i64) -> Result<i64, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh migrated database per test.
+    ///
+    /// `max_connections(1)` is mandatory with `in_memory`: each new connection
+    /// would otherwise open its own empty database and see none of the schema.
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!().run(&pool).await.expect("migrations");
+        pool
+    }
+
+    async fn phase_row(pool: &SqlitePool, id: i64) -> (String, Option<i64>, Option<String>) {
+        sqlx::query_as(
+            "SELECT status, actual_duration_sec, end_time FROM routine_phases WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("phase row")
+    }
+
+    #[test]
+    fn credits_exactly_the_reported_duration_not_the_wall_clock_span() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let (_, phases) = insert_routine(
+                &pool,
+                "focus",
+                &[NewPhase {
+                    phase_type: "focus",
+                    duration_sec: 1_500,
+                }],
+            )
+            .await
+            .unwrap();
+            let phase_id = phases[0].id;
+
+            // Backdate the start by an hour: the old implementation derived the
+            // credit from julianday(end) - julianday(start) and would bill all
+            // 3600 seconds, which is how suspending the machine inflated focus time.
+            sqlx::query("UPDATE routine_phases SET start_time = ?1 WHERE id = ?2")
+                .bind((Utc::now() - Duration::hours(1)).to_rfc3339())
+                .bind(phase_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            finish_routine_phase(&pool, phase_id, "completed", 900)
+                .await
+                .unwrap();
+            let (status, credited, end_time) = phase_row(&pool, phase_id).await;
+            assert_eq!(status, "completed");
+            assert_eq!(credited, Some(900));
+            assert!(end_time.is_some());
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn never_credits_a_negative_duration() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let (_, phases) = insert_routine(
+                &pool,
+                "timer",
+                &[NewPhase {
+                    phase_type: "timer",
+                    duration_sec: 60,
+                }],
+            )
+            .await
+            .unwrap();
+            finish_routine_phase(&pool, phases[0].id, "cancelled", -5)
+                .await
+                .unwrap();
+            assert_eq!(phase_row(&pool, phases[0].id).await.1, Some(0));
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn reconciles_routines_phases_and_sessions_left_running() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let (routine_id, phases) = insert_routine(
+                &pool,
+                "focus",
+                &[
+                    NewPhase {
+                        phase_type: "focus",
+                        duration_sec: 1_500,
+                    },
+                    NewPhase {
+                        phase_type: "short_break",
+                        duration_sec: 300,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+            // Simulate a crash: phase one running, nothing closed out.
+            start_routine_phase(&pool, phases[0].id).await.unwrap();
+            sqlx::query(
+                "INSERT INTO sessions (session_type, duration_min, start_time, status) \
+                 VALUES ('pomodoro', 25, ?1, 'running')",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let report = reconcile_orphans(&pool).await.unwrap();
+            assert_eq!(report.routines, 1);
+            assert_eq!(report.phases, 1);
+            assert_eq!(report.sessions, 1);
+
+            let (status, credited, end_time) = phase_row(&pool, phases[0].id).await;
+            assert_eq!(status, "interrupted");
+            assert_eq!(credited, Some(0), "interrupted work must credit nothing");
+            assert!(end_time.is_some());
+            let routine: (String,) = sqlx::query_as("SELECT status FROM routines WHERE id = ?1")
+                .bind(routine_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(routine.0, "interrupted");
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn reconciliation_is_idempotent() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let (_, phases) = insert_routine(
+                &pool,
+                "focus",
+                &[NewPhase {
+                    phase_type: "focus",
+                    duration_sec: 1_500,
+                }],
+            )
+            .await
+            .unwrap();
+            start_routine_phase(&pool, phases[0].id).await.unwrap();
+
+            assert!(!reconcile_orphans(&pool).await.unwrap().is_empty());
+            // It runs on every launch, so a second pass must be a no-op.
+            assert!(reconcile_orphans(&pool).await.unwrap().is_empty());
+            pool.close().await;
+        });
+    }
+
+    #[test]
+    fn reconciles_workflow_runs_and_steps_left_running() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let started = Utc::now().to_rfc3339();
+            let run: (i64,) = sqlx::query_as(
+                "INSERT INTO workflow_runs (workflow_id,workflow_name,trigger_kind,status,started_at) \
+                 VALUES ('wf','Test','launcher','running',?1) RETURNING id",
+            )
+            .bind(&started)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO workflow_step_runs (run_id,node_id,label,action_kind,status,started_at) \
+                 VALUES (?1,'n1','Step','shell','running',?2)",
+            )
+            .bind(run.0)
+            .bind(&started)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let report = reconcile_orphans(&pool).await.unwrap();
+            assert_eq!(report.workflow_runs, 1);
+            assert_eq!(report.workflow_steps, 1);
+
+            let row: (String, Option<String>, Option<String>) =
+                sqlx::query_as("SELECT status, ended_at, error FROM workflow_runs WHERE id = ?1")
+                    .bind(run.0)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(row.0, "interrupted");
+            assert!(row.1.is_some());
+            assert!(row.2.is_some(), "the user should learn why the run stopped");
+            pool.close().await;
+        });
+    }
+
+    /// The metric this whole redesign protects: an interrupted routine must
+    /// contribute only its credited awake seconds to the dashboard.
+    #[test]
+    fn dashboard_credits_only_awake_seconds_of_an_interrupted_routine() {
+        tauri::async_runtime::block_on(async {
+            let pool = test_pool().await;
+            let (routine_id, phases) = insert_routine(
+                &pool,
+                "focus",
+                &[NewPhase {
+                    phase_type: "focus",
+                    duration_sec: 1_500,
+                }],
+            )
+            .await
+            .unwrap();
+            start_routine_phase(&pool, phases[0].id).await.unwrap();
+            // Awake for 10 minutes, then the machine slept through the rest.
+            finish_routine_phase(&pool, phases[0].id, "interrupted", 600)
+                .await
+                .unwrap();
+            finish_routine(&pool, routine_id, "interrupted")
+                .await
+                .unwrap();
+
+            let dashboard = dashboard(&pool).await.unwrap();
+            assert_eq!(dashboard.today_sec, 600);
+            assert_eq!(dashboard.today_count, 1);
+            assert_eq!(dashboard.recent.len(), 1);
+            assert_eq!(dashboard.recent[0].status, "interrupted");
+            assert_eq!(dashboard.recent[0].duration_sec, 600);
+            pool.close().await;
+        });
+    }
 
     #[test]
     fn migrations_create_command_platform_without_losing_legacy_tables() {

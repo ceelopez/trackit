@@ -12,6 +12,7 @@
   onMount(() => { initTimerStore(); initWorkflowStore(); });
   onDestroy(() => { destroyTimerStore(); destroyWorkflowStore(); });
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
+  const away = (seconds: number) => seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.round(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h ${Math.round((seconds % 3600) / 60)}m`;
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   async function hide(event: MouseEvent) { event.stopPropagation(); await invoke("hide_timer_window"); }
   async function skip(event: MouseEvent) { event.stopPropagation(); await invoke("skip_break"); }
@@ -36,7 +37,11 @@
         <small class:error-text={workflow.status === "failed"}>{workflow.error ?? workflow.lastMessage}</small>
       {:else if routine}
         <strong>{clock(routine.isTracking ? routine.elapsedSec : routine.remainingSec)}</strong>
-        <span>{routine.isTracking ? "Learning · tracking" : `${title(routine.phaseType)} · ${routine.phaseIndex + 1}/${routine.phaseCount}`}</span>
+        <span>
+          {routine.isTracking ? "Learning · tracking" : `${title(routine.phaseType)} · ${routine.phaseIndex + 1}/${routine.phaseCount}`}
+          {#if routine.awaySec > 0}· {away(routine.awaySec)} away{/if}
+        </span>
+        {#if routine.dbError}<small class="error-text" title={routine.dbError}>Not saved: {routine.dbError}</small>{/if}
       {:else}
         <strong>Trackit</strong><span>No active work</span>
       {/if}

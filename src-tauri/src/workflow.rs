@@ -28,6 +28,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tungstenite::{connect, Message};
 use uuid::Uuid;
+
+use crate::state::lock_or_recover;
 use wait_timeout::ChildExt;
 
 use crate::{
@@ -112,10 +114,7 @@ pub async fn run_workflow(
 ) -> Result<RunWorkflowResult, String> {
     let state = app.state::<WorkflowAppState>();
     {
-        let mut active = state
-            .active
-            .lock()
-            .map_err(|_| "Workflow state unavailable")?;
+        let mut active = lock_or_recover(&state.active);
         if active
             .as_ref()
             .is_some_and(|workflow| workflow.state.status == "running")
@@ -154,10 +153,7 @@ pub async fn run_workflow(
         last_message: "Preparing workflow".into(),
         error: None,
     };
-    *state
-        .active
-        .lock()
-        .map_err(|_| "Workflow state unavailable")? = Some(ActiveWorkflow {
+    *lock_or_recover(&state.active) = Some(ActiveWorkflow {
         state: initial.clone(),
         cancel: cancel.clone(),
     });
@@ -165,6 +161,10 @@ pub async fn run_workflow(
     show_timer_window(&app);
     let worker_app = app.clone();
     thread::spawn(move || {
+        let _guard = WorkflowGuard {
+            app: worker_app.clone(),
+            run_id: row.0,
+        };
         execute_workflow(
             worker_app,
             pool,
@@ -178,13 +178,55 @@ pub async fn run_workflow(
     Ok(RunWorkflowResult { run_id: row.0 })
 }
 
+/// Releases a wedged `active` slot if the worker thread unwound.
+///
+/// Without this, a panicking worker never reaches `finish_run`, so `active` stays
+/// `status: "running"` forever and every later `run_workflow` fails with "A
+/// workflow is already running" — unrecoverable short of restarting the app.
+///
+/// Deliberately does no database work: panicking inside `Drop` during unwind
+/// aborts the process. The orphaned `workflow_runs` row is closed out by
+/// `db::reconcile_orphans` on the next launch.
+struct WorkflowGuard {
+    app: AppHandle,
+    run_id: i64,
+}
+
+impl Drop for WorkflowGuard {
+    fn drop(&mut self) {
+        let Some(state) = self.app.try_state::<WorkflowAppState>() else {
+            return;
+        };
+        let mut guard = lock_or_recover(&state.active);
+        // Only a still-"running" slot for this run means the worker died before
+        // finishing. `finish_run` intentionally retains a "failed" state so the
+        // widget can offer Retry, and that must not be clobbered here.
+        let wedged = guard
+            .as_ref()
+            .is_some_and(|active| active.state.run_id == self.run_id && active.state.status == "running");
+        if !wedged {
+            return;
+        }
+        eprintln!(
+            "trackit: workflow run {} worker exited unexpectedly",
+            self.run_id
+        );
+        let mut snapshot = guard.as_ref().map(|active| active.state.clone());
+        *guard = None;
+        drop(guard);
+        if let Some(state) = snapshot.take().as_mut() {
+            state.status = "failed".into();
+            state.last_message = "Workflow stopped unexpectedly".into();
+            state.error = Some("The workflow worker stopped unexpectedly".into());
+            let _ = self.app.emit(WORKFLOW_EVENT, state.clone());
+        }
+    }
+}
+
 #[tauri::command]
 pub fn get_workflow_state(app: AppHandle) -> Option<WorkflowState> {
     let state = app.try_state::<WorkflowAppState>()?;
-    let snapshot = state
-        .active
-        .lock()
-        .ok()?
+    let snapshot = lock_or_recover(&state.active)
         .as_ref()
         .map(|active| active.state.clone());
     snapshot
@@ -195,10 +237,7 @@ pub fn cancel_workflow(app: AppHandle) -> Result<(), String> {
     let state = app
         .try_state::<WorkflowAppState>()
         .ok_or("Workflow state unavailable")?;
-    let guard = state
-        .active
-        .lock()
-        .map_err(|_| "Workflow state unavailable")?;
+    let guard = lock_or_recover(&state.active);
     let active = guard.as_ref().ok_or("No workflow is running")?;
     if active.state.status != "running" {
         return Err("The workflow is no longer running".into());
@@ -639,16 +678,12 @@ fn run_parallel(
                     &mut local,
                     &child_cancel,
                 );
-                results.lock().expect("parallel results").push(result);
+                lock_or_recover(&results).push(result);
             });
         }
     });
     let mut outputs = Vec::new();
-    for result in results
-        .lock()
-        .map_err(|_| "Parallel workflow state unavailable")?
-        .drain(..)
-    {
+    for result in lock_or_recover(&results).drain(..) {
         outputs.push(result?);
     }
     Ok(Value::Array(outputs))
@@ -838,10 +873,8 @@ fn update_state(
         error: error.map(redact),
     };
     if let Some(state) = app.try_state::<WorkflowAppState>() {
-        if let Ok(mut guard) = state.active.lock() {
-            if let Some(active) = guard.as_mut() {
-                active.state = next.clone();
-            }
+        if let Some(active) = lock_or_recover(&state.active).as_mut() {
+            active.state = next.clone();
         }
     }
     if error.is_none() {
@@ -869,7 +902,8 @@ fn finish_run(app: &AppHandle, pool: &SqlitePool, run_id: i64, status: &str, err
     );
     let completed = if let Some(state) = app.try_state::<WorkflowAppState>() {
         let mut snapshot = None;
-        if let Ok(mut guard) = state.active.lock() {
+        {
+            let mut guard = lock_or_recover(&state.active);
             if let Some(active) = guard.as_mut() {
                 active.state.status = status.into();
                 active.state.error = safe_error.clone();

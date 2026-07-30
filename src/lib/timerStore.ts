@@ -14,6 +14,12 @@ export interface RoutineState {
   canSkipPhase: boolean;
   isTracking: boolean;
   elapsedSec: number;
+  /** Seconds the machine was suspended during this phase or tracker session. */
+  awaySec: number;
+  /** Emission timestamp, available for interpolating between ticks. */
+  nowMs: number;
+  /** Set when a timer-path write to SQLite failed, so this run may not be recorded. */
+  dbError: string | null;
 }
 
 const { subscribe, set } = writable<RoutineState | null>(null);
