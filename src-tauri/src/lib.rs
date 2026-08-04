@@ -4,6 +4,7 @@
 //! migrations), the notification plugin, the tray, the background routine
 //! engine, and the IPC command handlers.
 
+mod ai;
 mod commands;
 mod context;
 mod db;
@@ -35,6 +36,7 @@ fn install_panic_hook() {
 pub fn run() {
     install_panic_hook();
     tauri::Builder::default()
+        .plugin(tauri_plugin_mic_recorder::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -99,7 +101,11 @@ pub fn run() {
         })
         .manage(timer::AppState::default())
         .manage(context::ContextState::default())
+        .manage(ai::TtsState::default())
         .invoke_handler(tauri::generate_handler![
+            ai::interpret_command,
+            ai::transcribe_audio,
+            ai::speak,
             commands::start_focus,
             commands::start_relax,
             commands::start_meditation,

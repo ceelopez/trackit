@@ -791,6 +791,8 @@ fn finish_completed(app: &AppHandle, routine_id: i64, routine_type: &str) {
     set_tray_tooltip(app, IDLE_TOOLTIP);
     hide_timer_window(app);
     let _ = app.emit(COMPLETED_EVENT, ());
+    let spoken = format!("{} complete", display_name(routine_type));
+    crate::ai::speak_if_enabled(app, &spoken);
     use tauri_plugin_notification::NotificationExt;
     let _ = app
         .notification()
@@ -816,6 +818,7 @@ fn finish_interrupted(app: &AppHandle, ctx: &RoutineCtx, index: usize, away_sec:
     hide_timer_window(app);
     let _ = app.emit(CANCELLED_EVENT, ());
     let phase = ctx.plan.phase_at(index);
+    crate::ai::speak_if_enabled(app, "Routine interrupted");
     use tauri_plugin_notification::NotificationExt;
     let _ = app
         .notification()
@@ -830,6 +833,8 @@ fn finish_interrupted(app: &AppHandle, ctx: &RoutineCtx, index: usize, away_sec:
 }
 
 fn notify_phase_start(app: &AppHandle, routine_type: &str, phase_type: &str) {
+    let spoken = format!("{} starts now", display_name(phase_type));
+    crate::ai::speak_if_enabled(app, &spoken);
     use tauri_plugin_notification::NotificationExt;
     let _ = app
         .notification()

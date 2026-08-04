@@ -64,11 +64,18 @@ export interface LauncherCommand {
   keywords: string;
   category: string;
   icon: string;
-  actionKind: "routine" | "panel";
+  actionKind: "routine" | "panel" | "ai";
   actionRef: string;
   inputSchema: string;
   contextRule?: string;
   shortcut?: string;
+}
+
+/** A routine plan produced by the AI interpreter. */
+export interface AiPlan {
+  action: string;
+  arg: number | null;
+  explanation: string;
 }
 
 export interface CommandInput {

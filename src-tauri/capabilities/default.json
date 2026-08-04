@@ -2,7 +2,10 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions for the Trackit overlay window",
-  "windows": ["overlay", "timer"],
+  "windows": [
+    "overlay",
+    "timer"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-show",
@@ -13,6 +16,7 @@
     "core:window:allow-set-size",
     "core:event:default",
     "notification:default",
-    "global-shortcut:default"
+    "global-shortcut:default",
+    "mic-recorder:default"
   ]
 }
