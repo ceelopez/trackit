@@ -18,5 +18,11 @@
     "lib": ["ESNext", "DOM", "DOM.Iterable"],
     "types": ["svelte", "vite/client"]
   },
-  "include": ["src/**/*.d.ts", "src/**/*.ts", "src/**/*.js", "src/**/*.svelte"]
+  "include": [
+    "src/**/*.d.ts",
+    "src/**/*.ts",
+    "src/**/*.js",
+    "src/**/*.svelte",
+    "sdk/**/*.d.ts"
+  ]
 }

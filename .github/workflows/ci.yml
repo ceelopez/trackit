@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch makes an in-flight run redundant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (typecheck + IPC boundary)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm check
+      # Catches a renamed command or a changed argument name, which TypeScript
+      # cannot see across the invoke() boundary.
+      - name: Verify the IPC boundary
+        run: pnpm check:ipc
+
+  rust:
+    name: Rust (fmt + test + clippy)
+    # windows-latest, not ubuntu: this crate links tauri, which on Linux needs
+    # libwebkit2gtk-4.1-dev, libgtk-3-dev, libayatana-appindicator3-dev and
+    # librsvg2-dev installed through apt — slow and brittle for an app that
+    # ships on Windows. Add a Linux job if and when Linux becomes a target.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Check formatting
+        run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      # Blocking. Clippy's first run against this crate found only 4 warnings and
+      # all are fixed, so there is no backlog to grandfather in.
+      - name: Lint
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

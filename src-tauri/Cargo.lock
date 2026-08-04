@@ -4578,6 +4578,8 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-notification",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -5,29 +5,35 @@
 //! engine, and the IPC command handlers.
 
 mod commands;
+mod context;
 mod db;
+mod platform;
+mod shortcuts;
+mod state;
 mod timer;
 mod tray;
 
 use tauri::{Manager, WindowEvent};
-use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
-use tray::toggle_overlay;
 
-/// The global hotkey that surfaces the overlay.
+/// Makes worker-thread panics visible.
 ///
-/// Per the PRD: `Cmd + Shift + Space` on macOS, `Alt + Shift + Space`
-/// elsewhere. Kept in one place so it's trivial to change or make configurable.
-#[cfg(target_os = "macos")]
-fn overlay_shortcut() -> Shortcut {
-    Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Space)
-}
-#[cfg(not(target_os = "macos"))]
-fn overlay_shortcut() -> Shortcut {
-    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space)
+/// Routine workers run on detached threads, so a panic there is
+/// otherwise silent — the `Drop` guards clean up state but leave no trace of why.
+///
+/// Note that a release build on Windows is a GUI-subsystem binary with no
+/// attached console, so this reaches a terminal only in development. Routing it
+/// to a file would need a logging plugin.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("trackit: PANIC {info}");
+        previous(info);
+    }));
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(
@@ -42,15 +48,29 @@ pub fn run() {
             // so the pool is ready when commands/timer need it. Block on the
             // async connect: setup runs once at launch.
             let handle = app.handle().clone();
-            let database =
-                tauri::async_runtime::block_on(async move { db::connect(&handle).await })
-                    .expect("failed to initialize database");
+            let database = tauri::async_runtime::block_on(async move {
+                let database = db::connect(&handle).await?;
+                // Close out anything left mid-flight by a crash or force-quit
+                // before the engine can observe it. Best-effort: a failure here
+                // leaves stale rows but the database is still perfectly usable,
+                // so it must not stop the app from launching.
+                match db::reconcile_orphans(&database.0).await {
+                    Ok(report) if !report.is_empty() => eprintln!(
+                        "trackit: reconciled {} routine(s), {} phase(s), {} session(s) left running",
+                        report.routines, report.phases, report.sessions
+                    ),
+                    Err(error) => eprintln!("trackit: reconciliation failed: {error}"),
+                    _ => {}
+                }
+                Ok::<_, String>(database)
+            })
+            .expect("failed to initialize database");
             app.manage(database);
+            platform::remove_legacy_extension_files(app.handle());
 
             // Build the tray (status indicator + menu). Failure here is fatal
             // because the tray is the only persistent UI surface.
             tray::build_tray(app.handle())?;
-
             // Register the global hotkey. Desktop-only plugin.
             //
             // Registration is best-effort: if the key is already taken (by
@@ -59,15 +79,9 @@ pub fn run() {
             // still works, so the app remains usable.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                if let Err(e) = app.global_shortcut().on_shortcut(
-                    overlay_shortcut(),
-                    move |app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            toggle_overlay(app);
-                        }
-                    },
-                ) {
+                if let Err(e) =
+                    tauri::async_runtime::block_on(shortcuts::refresh_shortcuts(app.handle()))
+                {
                     eprintln!("warning: could not register global hotkey (it may be in use): {e}");
                 }
             }
@@ -84,15 +98,45 @@ pub fn run() {
             }
         })
         .manage(timer::AppState::default())
+        .manage(context::ContextState::default())
         .invoke_handler(tauri::generate_handler![
             commands::start_focus,
             commands::start_relax,
             commands::start_meditation,
+            commands::start_timer,
+            commands::start_learning,
+            commands::start_stopwatch,
+            commands::start_gaming,
             commands::cancel_routine,
+            commands::stop_tracker,
             commands::skip_break,
             commands::get_routine_state,
+            commands::get_behavior_usage,
+            commands::get_dashboard,
+            commands::get_settings,
+            commands::save_settings,
             commands::hide_overlay,
             commands::hide_timer_window,
+            context::get_active_context,
+            platform::list_launcher_commands,
+            platform::list_projects,
+            platform::save_project,
+            platform::delete_project,
+            platform::open_path,
+            platform::create_todo,
+            platform::list_todos,
+            platform::set_todo_completed,
+            platform::delete_todo,
+            platform::list_todo_categories,
+            platform::create_todo_category,
+            platform::delete_todo_category,
+            platform::list_themes,
+            platform::save_theme,
+            platform::set_active_theme,
+            platform::get_active_theme,
+            platform::get_dashboard_summary,
+            shortcuts::set_launcher_shortcut,
+            shortcuts::get_launcher_shortcut,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

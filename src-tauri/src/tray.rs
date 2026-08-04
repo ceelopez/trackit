@@ -19,7 +19,7 @@ const WIDGET_MARGIN: i32 = 24;
 /// Builds the tray icon and its menu. Call once during app setup.
 pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Toggle Overlay", true, None::<&str>)?;
-    let show_timer = MenuItem::with_id(app, "show-timer", "Show Timer", true, None::<&str>)?;
+    let show_timer = MenuItem::with_id(app, "show-timer", "Show Status", true, None::<&str>)?;
     let cancel = MenuItem::with_id(app, "cancel", "End Routine", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Trackit", true, None::<&str>)?;
@@ -41,8 +41,11 @@ fn on_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     match event.id().as_ref() {
         "toggle" => toggle_overlay(app),
         "show-timer" => show_timer_window(app),
+        // `end_active`, not `cancel_routine`: an open-ended tracker has
+        // no planned end, so stopping it from here records it as completed rather
+        // than throwing the session away as cancelled.
         "cancel" => {
-            crate::timer::cancel_routine(app);
+            crate::timer::end_active(app);
         }
         "quit" => {
             app.exit(0);
@@ -120,13 +123,13 @@ fn position_bottom_right(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor_size = monitor.size();
     let monitor_pos = monitor.position();
 
-    // outer_size() returns physical pixels. Fall back to converting the 244×88
+    // outer_size() returns physical pixels. Fall back to converting the 360×116
     // logical config size if the OS hasn't realized them yet.
     let (win_w, win_h) = match window.outer_size() {
         Ok(s) => (s.width as i32, s.height as i32),
         Err(_) => {
             let scale = window.scale_factor().unwrap_or(1.0);
-            let LogicalSize { width, height } = LogicalSize::new(244.0, 88.0);
+            let LogicalSize { width, height } = LogicalSize::new(360.0, 116.0);
             ((width * scale) as i32, (height * scale) as i32)
         }
     };

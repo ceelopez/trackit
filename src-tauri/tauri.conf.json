@@ -15,8 +15,8 @@
       {
         "label": "overlay",
         "title": "Trackit",
-        "width": 660,
-        "height": 460,
+        "width": 1180,
+        "height": 760,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -30,8 +30,8 @@
         "label": "timer",
         "url": "index.html?view=timer",
         "title": "Trackit Timer",
-        "width": 244,
-        "height": 88,
+        "width": 360,
+        "height": 116,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -42,7 +42,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
