@@ -29,7 +29,12 @@
   let notice = $state("");
   let searchEl = $state<HTMLInputElement>();
   let pickerEl = $state<HTMLDivElement>();
-  let settings = $state<AppSettings>({ dailyGoalMin: 60, favoriteThreshold: 3 });
+  let settings = $state<AppSettings>({
+    dailyGoalMin: 60, favoriteThreshold: 3,
+    aiEnabled: false, aiOllamaUrl: "http://localhost:11434", aiOllamaModel: "qwen2.5:7b",
+    sttEnabled: false, sttUrl: "http://localhost:8000/v1",
+    ttsEnabled: false,
+  });
   let dashboard = $state<Dashboard | null>(null);
   let dashboardSummary = $state<DashboardSummary | null>(null);
   let projects = $state<Project[]>([]);
@@ -261,7 +266,7 @@
   }
   async function saveSettings() {
     try {
-      await ipc.saveSettings(settings.dailyGoalMin, settings.favoriteThreshold);
+      await ipc.saveSettings(settings);
       await ipc.setLauncherShortcut(launcherShortcut);
       notice = "Settings and launcher shortcut saved.";
     }
@@ -387,6 +392,14 @@
           <div class="setting"><div><strong>Favorite threshold</strong><small>Promote commands after repeated use.</small></div><select bind:value={settings.favoriteThreshold}>{#each [1,2,3,5,10] as value}<option value={value}>{value} launches</option>{/each}</select></div>
           <div class="setting"><div><strong>Command center shortcut</strong><small>Re-registers immediately and reports OS conflicts.</small></div><input class="shortcut-input" bind:value={launcherShortcut} placeholder="Alt+Shift+Space" /></div>
           <h2>Theme</h2><div class="theme-grid">{#each themes as theme}<button class:active-theme={activeTheme?.id === theme.id} onclick={() => selectTheme(theme)} style={`--swatch:${parseJson<Record<string,string>>(theme.tokens, {}).accent ?? "#78b9e8"};--theme-bg:${parseJson<Record<string,string>>(theme.tokens, {}).surface ?? "#151b29"}`}><span></span><strong>{theme.name}</strong><small>{theme.builtIn ? "Built in" : "Custom"}</small></button>{/each}</div>
+          <h2>Voice &amp; AI</h2>
+          <p class="setting-help">Optional, all off by default. Each runs over a local server you start yourself.</p>
+          <div class="setting"><div><strong>AI command interpreter</strong><small>Map natural language to routines via a local Ollama model. Triggered by Ctrl/Cmd+Enter.</small></div><input type="checkbox" bind:checked={settings.aiEnabled} /></div>
+          <div class="setting"><div><small>Ollama URL</small></div><input bind:value={settings.aiOllamaUrl} placeholder="http://localhost:11434" /></div>
+          <div class="setting"><div><small>Model</small></div><input bind:value={settings.aiOllamaModel} placeholder="qwen2.5:7b" /></div>
+          <div class="setting"><div><strong>Speech-to-text</strong><small>Transcribe voice via an OpenAI-compatible endpoint (e.g. a local Parakeet server).</small></div><input type="checkbox" bind:checked={settings.sttEnabled} /></div>
+          <div class="setting"><div><small>STT endpoint</small></div><input bind:value={settings.sttUrl} placeholder="http://localhost:8000/v1" /></div>
+          <div class="setting"><div><strong>Text-to-speech</strong><small>Speak routine phase transitions and completion using your OS voice.</small></div><input type="checkbox" bind:checked={settings.ttsEnabled} /></div>
           <div class="button-row settings-actions"><button class="primary" onclick={saveSettings}>Save settings</button></div>
         </div>
       {/if}

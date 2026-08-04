@@ -35,6 +35,14 @@ pub struct BehaviorUsage {
 pub struct AppSettings {
     pub daily_goal_min: i64,
     pub favorite_threshold: i64,
+    /// AI / STT / TTS toggles + endpoints. Stored as strings in the settings
+    /// table; surfaced as concrete types here for the frontend.
+    pub ai_enabled: bool,
+    pub ai_ollama_url: String,
+    pub ai_ollama_model: String,
+    pub stt_enabled: bool,
+    pub stt_url: String,
+    pub tts_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -290,6 +298,12 @@ pub async fn app_settings(pool: &SqlitePool) -> Result<AppSettings, String> {
     Ok(AppSettings {
         daily_goal_min: setting_i64(pool, "daily_goal_min", 60).await?,
         favorite_threshold: setting_i64(pool, "favorite_threshold", 3).await?,
+        ai_enabled: setting_bool(pool, "ai_enabled").await,
+        ai_ollama_url: setting_str(pool, "ai_ollama_url", "http://localhost:11434").await?,
+        ai_ollama_model: setting_str(pool, "ai_ollama_model", "qwen2.5:7b").await?,
+        stt_enabled: setting_bool(pool, "stt_enabled").await,
+        stt_url: setting_str(pool, "stt_url", "http://localhost:8000/v1").await?,
+        tts_enabled: setting_bool(pool, "tts_enabled").await,
     })
 }
 
@@ -297,14 +311,26 @@ pub async fn save_settings(
     pool: &SqlitePool,
     daily_goal_min: i64,
     favorite_threshold: i64,
+    ai_enabled: bool,
+    ai_ollama_url: &str,
+    ai_ollama_model: &str,
+    stt_enabled: bool,
+    stt_url: &str,
+    tts_enabled: bool,
 ) -> Result<(), String> {
     for (key, value) in [
-        ("daily_goal_min", daily_goal_min),
-        ("favorite_threshold", favorite_threshold),
+        ("daily_goal_min", daily_goal_min.to_string()),
+        ("favorite_threshold", favorite_threshold.to_string()),
+        ("ai_enabled", ai_enabled.to_string()),
+        ("ai_ollama_url", ai_ollama_url.to_string()),
+        ("ai_ollama_model", ai_ollama_model.to_string()),
+        ("stt_enabled", stt_enabled.to_string()),
+        ("stt_url", stt_url.to_string()),
+        ("tts_enabled", tts_enabled.to_string()),
     ] {
         sqlx::query("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
             .bind(key)
-            .bind(value.to_string())
+            .bind(value)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -321,6 +347,20 @@ async fn setting_i64(pool: &SqlitePool, key: &str, default: i64) -> Result<i64, 
     Ok(value
         .and_then(|(value,)| value.parse().ok())
         .unwrap_or(default))
+}
+
+async fn setting_str(pool: &SqlitePool, key: &str, default: &str) -> Result<String, String> {
+    let value: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(value.map(|(v,)| v).unwrap_or_else(|| default.to_owned()))
+}
+
+/// Reads a setting as a bool. Anything other than literal "true" is false.
+async fn setting_bool(pool: &SqlitePool, key: &str) -> bool {
+    setting_str(pool, key, "false").await.unwrap_or_default() == "true"
 }
 
 pub async fn dashboard(pool: &SqlitePool) -> Result<Dashboard, String> {

@@ -25,6 +25,12 @@ export interface DbErrorEvent {
 export interface AppSettings {
   dailyGoalMin: number;
   favoriteThreshold: number;
+  aiEnabled: boolean;
+  aiOllamaUrl: string;
+  aiOllamaModel: string;
+  sttEnabled: boolean;
+  sttUrl: string;
+  ttsEnabled: boolean;
 }
 
 export interface RecentActivity {

@@ -35,8 +35,17 @@ export const ipc = {
   getBehaviorUsage: () => invoke<BehaviorUsage[]>("get_behavior_usage"),
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
   getSettings: () => invoke<AppSettings>("get_settings"),
-  saveSettings: (dailyGoalMin: number, favoriteThreshold: number) =>
-    invoke<void>("save_settings", { dailyGoalMin, favoriteThreshold }),
+  saveSettings: (s: AppSettings) =>
+    invoke<void>("save_settings", {
+      dailyGoalMin: s.dailyGoalMin,
+      favoriteThreshold: s.favoriteThreshold,
+      aiEnabled: s.aiEnabled,
+      aiOllamaUrl: s.aiOllamaUrl,
+      aiOllamaModel: s.aiOllamaModel,
+      sttEnabled: s.sttEnabled,
+      sttUrl: s.sttUrl,
+      ttsEnabled: s.ttsEnabled,
+    }),
   hideOverlay: () => invoke<void>("hide_overlay"),
   hideTimerWindow: () => invoke<void>("hide_timer_window"),
 

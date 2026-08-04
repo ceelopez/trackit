@@ -272,11 +272,28 @@ pub async fn save_settings(
     app: AppHandle,
     daily_goal_min: i64,
     favorite_threshold: i64,
+    ai_enabled: bool,
+    ai_ollama_url: String,
+    ai_ollama_model: String,
+    stt_enabled: bool,
+    stt_url: String,
+    tts_enabled: bool,
 ) -> Result<(), String> {
     if ![30, 60, 90, 120].contains(&daily_goal_min) || !(1..=10).contains(&favorite_threshold) {
         return Err("Invalid settings values".into());
     }
-    db::save_settings(&app.db()?, daily_goal_min, favorite_threshold).await
+    db::save_settings(
+        &app.db()?,
+        daily_goal_min,
+        favorite_threshold,
+        ai_enabled,
+        &ai_ollama_url,
+        &ai_ollama_model,
+        stt_enabled,
+        &stt_url,
+        tts_enabled,
+    )
+    .await
 }
 
 #[tauri::command]
