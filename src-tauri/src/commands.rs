@@ -94,6 +94,11 @@ pub async fn start_stopwatch(app: AppHandle, state: State<'_, AppState>) -> Resu
     start_tracker(app, state, "stopwatch").await
 }
 
+#[tauri::command]
+pub async fn start_gaming(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+    start_tracker(app, state, "gaming").await
+}
+
 async fn start_tracker(
     app: AppHandle,
     state: State<'_, AppState>,

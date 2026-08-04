@@ -966,6 +966,7 @@ pub fn display_name(value: &str) -> &str {
         "timer" => "Timer",
         "learning" => "Learning",
         "stopwatch" => "Stopwatch",
+        "gaming" => "Gaming",
         _ => value,
     }
 }
@@ -1147,6 +1148,7 @@ mod tests {
         assert_eq!(end_status(true), ("completed", "completed"));
         assert_eq!(end_status(false), ("cancelled", "cancelled"));
         assert_eq!(display_name("stopwatch"), "Stopwatch");
+        assert_eq!(display_name("gaming"), "Gaming");
     }
 
     /// Drives a two-round focus plan through `evaluate` and asserts the sequence

@@ -731,13 +731,43 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(timer_category.0, "Tools");
+            let gaming_command: (String, String, String) = sqlx::query_as(
+                "SELECT title,action_ref,category FROM launcher_commands WHERE id='builtin.gaming'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                gaming_command,
+                ("Gaming".into(), "gaming".into(), "Capacity".into())
+            );
+            let built_in_themes: Vec<(String, String)> =
+                sqlx::query_as("SELECT id,name FROM themes WHERE built_in=1 ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                built_in_themes,
+                vec![
+                    ("catppuccin-mocha".into(), "Catppuccin Mocha".into()),
+                    ("cyberpunk-pink".into(), "Cyberpunk Pink".into()),
+                    ("light-graphite".into(), "Light Graphite".into()),
+                    ("nord".into(), "Nord".into()),
+                ]
+            );
+            let active_theme: (String,) =
+                sqlx::query_as("SELECT value FROM settings WHERE key='active_theme'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(active_theme.0, "nord");
             let builtins: (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM launcher_commands WHERE source_kind='builtin'",
             )
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert!(builtins.0 >= 10);
+            assert!(builtins.0 >= 11);
             pool.close().await;
         });
         let _ = std::fs::remove_file(path);

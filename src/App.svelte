@@ -2,7 +2,8 @@
   import { onDestroy, onMount } from "svelte";
   import { ipc, isTauri } from "./lib/ipc";
   import { destroyTimerStore, initTimerStore, timerStore } from "./lib/timerStore";
-  import { fuzzyScore, parseJson } from "./lib/platform";
+  import { applyTheme, fuzzyScore, parseJson } from "./lib/platform";
+  import CommandIcon from "./lib/CommandIcon.svelte";
   import TodoPanel from "./panels/TodoPanel.svelte";
   import type {
     ActiveContext, AppSettings, CommandInput, Dashboard, DashboardSummary,
@@ -114,6 +115,7 @@
           { id:"preview.focus",sourceKind:"builtin",title:"Focus routine",description:"High-leverage focus blocks with breaks",keywords:'["focus","work"]',category:"Execution",icon:"◎",actionKind:"routine",actionRef:"focus",inputSchema:"" },
           { id:"builtin.timer",sourceKind:"builtin",title:"Timer",description:"A simple countdown for anything",keywords:'["timer","countdown","alarm"]',category:"Tools",icon:"T",actionKind:"routine",actionRef:"timer",inputSchema:"" },
           { id:"builtin.stopwatch",sourceKind:"builtin",title:"Stopwatch",description:"Track elapsed time without setting a duration",keywords:'["stopwatch","elapsed","count up"]',category:"Tools",icon:"S",actionKind:"routine",actionRef:"stopwatch",inputSchema:"" },
+          { id:"builtin.gaming",sourceKind:"builtin",title:"Gaming",description:"Track how long you have been gaming",keywords:'["gaming","game","play"]',category:"Capacity",icon:"G",actionKind:"routine",actionRef:"gaming",inputSchema:"" },
           { id:"system.dashboard",sourceKind:"builtin",title:"Dashboard",description:"Review focus, tasks, and projects",keywords:'["dashboard"]',category:"Insights",icon:"D",actionKind:"panel",actionRef:"dashboard",inputSchema:"" },
         ];
         todos = [
@@ -177,6 +179,7 @@
       }
       if (command.actionRef === "learning") { await ipc.startLearning(); await hide(); return; }
       if (command.actionRef === "stopwatch") { await ipc.startStopwatch(); await hide(); return; }
+      if (command.actionRef === "gaming") { await ipc.startGaming(); await hide(); return; }
       picker = command.actionRef;
       selectedIndex = 0;
       // Move focus onto the duration list so its highlighted option is announced.
@@ -260,17 +263,13 @@
   async function applyActiveTheme() {
     try { const theme = await ipc.getActiveTheme(); activeTheme = theme; applyTheme(theme); } catch { /* first migration may still be starting */ }
   }
-  function applyTheme(theme: Theme) {
-    const tokens = parseJson<Record<string, string>>(theme.tokens, {});
-    const root = document.documentElement;
-    for (const [key, value] of Object.entries(tokens)) root.style.setProperty(`--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`, value);
-  }
   async function stopActive() {
     if (routine?.isTracking) await ipc.stopTracker();
     else if (routine) await ipc.cancelRoutine();
   }
   async function hide() { try { await ipc.hideOverlay(); } catch { /* browser preview */ } }
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
+  const longClock = (seconds: number) => `${Math.floor(seconds / 3600).toString().padStart(2, "0")}:${Math.floor((seconds % 3600) / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   const duration = (seconds: number) => { const min = Math.round(seconds / 60); return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`; };
   const message = (reason: unknown, fallback: string) => typeof reason === "string" ? reason : reason instanceof Error ? reason.message : fallback;
@@ -401,7 +400,7 @@
         <button class="active-work" onclick={stopActive}>
           <span class="pulse"></span>
           <span><strong>{title(routine.routineType)}</strong><small>{title(routine.phaseType)}</small></span>
-          <span>{clock(routine.isTracking ? routine.elapsedSec : routine.remainingSec)} · stop</span>
+          <span>{routine.routineType === "gaming" ? longClock(routine.elapsedSec) : clock(routine.isTracking ? routine.elapsedSec : routine.remainingSec)} · stop</span>
         </button>
       {/if}
       <div class="launcher-content">
@@ -411,7 +410,7 @@
             <!-- No onmouseenter: moving the mouse used to overwrite the keyboard
                  highlight, so an arrow-key selection jumped under the cursor. -->
             <button type="button" id={`command-${command.id}`} class:selected={selectedIndex === index} role="option" aria-selected={selectedIndex === index} onclick={() => runCommand(command)}>
-              <span class="command-icon" aria-hidden="true">{command.icon}</span>
+              <CommandIcon action={command.actionRef} fallback={command.icon || command.title} />
               <span class="command-copy"><strong>{command.title}</strong><small>{command.description}</small></span>
               {#if command.shortcut}<kbd>{command.shortcut}</kbd>{:else}<span class="source">{command.sourceKind === "builtin" ? "" : command.sourceKind}</span>{/if}
             </button>

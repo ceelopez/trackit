@@ -26,6 +26,7 @@ export const ipc = {
   startTimer: (durationMin: number) => invoke<number>("start_timer", { durationMin }),
   startLearning: () => invoke<number>("start_learning"),
   startStopwatch: () => invoke<number>("start_stopwatch"),
+  startGaming: () => invoke<number>("start_gaming"),
   cancelRoutine: () => invoke<boolean>("cancel_routine"),
   stopTracker: () => invoke<void>("stop_tracker"),
   skipBreak: () => invoke<void>("skip_break"),

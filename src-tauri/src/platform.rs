@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::db::DbExt;
@@ -393,10 +393,14 @@ pub async fn delete_todo_category(app: AppHandle, id: String) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn list_themes(app: AppHandle) -> Result<Vec<Theme>, String> {
-    sqlx::query_as("SELECT id,name,tokens,built_in FROM themes ORDER BY built_in DESC,name")
-        .fetch_all(&app.db()?)
-        .await
-        .map_err(|e| e.to_string())
+    sqlx::query_as(
+        "SELECT id,name,tokens,built_in FROM themes ORDER BY built_in DESC, \
+         CASE id WHEN 'nord' THEN 0 WHEN 'catppuccin-mocha' THEN 1 \
+         WHEN 'cyberpunk-pink' THEN 2 WHEN 'light-graphite' THEN 3 ELSE 4 END, name",
+    )
+    .fetch_all(&app.db()?)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -433,21 +437,22 @@ pub async fn save_theme(
 #[tauri::command]
 pub async fn set_active_theme(app: AppHandle, id: String) -> Result<(), String> {
     let pool = app.db()?;
-    let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM themes WHERE id=?1")
-        .bind(&id)
-        .fetch_one(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    if exists.0 == 0 {
-        return Err("Theme not found".into());
-    }
-    set_setting(&pool, "active_theme", &id).await
+    let theme: Option<Theme> =
+        sqlx::query_as("SELECT id,name,tokens,built_in FROM themes WHERE id=?1")
+            .bind(&id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let theme = theme.ok_or("Theme not found")?;
+    set_setting(&pool, "active_theme", &id).await?;
+    app.emit("trackit://theme-changed", theme)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn get_active_theme(app: AppHandle) -> Result<Theme, String> {
     let pool = app.db()?;
-    let id = get_setting(&pool, "active_theme", "midnight").await?;
+    let id = get_setting(&pool, "active_theme", "nord").await?;
     sqlx::query_as("SELECT id,name,tokens,built_in FROM themes WHERE id=?1")
         .bind(id)
         .fetch_one(&pool)
@@ -526,6 +531,7 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
 
 fn validate_theme(tokens: &Value) -> Result<(), String> {
     const ALLOWED: &[&str] = &[
+        "colorScheme",
         "background",
         "surface",
         "surfaceHover",
@@ -542,6 +548,11 @@ fn validate_theme(tokens: &Value) -> Result<(), String> {
     }
     if object.values().any(|value| !value.is_string()) {
         return Err("Theme token values must be strings".into());
+    }
+    if let Some(scheme) = object.get("colorScheme").and_then(Value::as_str) {
+        if !matches!(scheme, "dark" | "light") {
+            return Err("Theme color scheme must be dark or light".into());
+        }
     }
     Ok(())
 }
@@ -562,6 +573,8 @@ mod tests {
     fn rejects_arbitrary_theme_css() {
         let theme = serde_json::json!({"background":"#000","css":"body{display:none}"});
         assert!(validate_theme(&theme).is_err());
+        let invalid_scheme = serde_json::json!({"colorScheme":"neon"});
+        assert!(validate_theme(&invalid_scheme).is_err());
     }
 
     #[test]

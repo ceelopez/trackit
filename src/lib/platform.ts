@@ -6,7 +6,7 @@
  */
 
 export * from "./types";
-import type { LauncherCommand } from "./types";
+import type { LauncherCommand, Theme } from "./types";
 
 /**
  * Parses JSON that came from the database, falling back rather than throwing.
@@ -18,6 +18,29 @@ import type { LauncherCommand } from "./types";
  */
 export function parseJson<T>(value: string, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
+}
+
+export function applyTheme(theme: Theme) {
+  const tokens = {
+    colorScheme: "dark",
+    background: "#2e3440",
+    surface: "#3b4252",
+    surfaceHover: "#434c5e",
+    text: "#eceff4",
+    muted: "#aeb8c8",
+    accent: "#88c0d0",
+    accentSoft: "rgba(136,192,208,.18)",
+    radius: "14px",
+    font: "-apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif",
+    ...parseJson<Record<string, string>>(theme.tokens, {}),
+  };
+  const root = document.documentElement;
+  for (const [key, value] of Object.entries(tokens)) {
+    root.style.setProperty(
+      `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`,
+      value,
+    );
+  }
 }
 
 export function fuzzyScore(command: LauncherCommand, query: string): number {

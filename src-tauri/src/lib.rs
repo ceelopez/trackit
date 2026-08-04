@@ -106,6 +106,7 @@ pub fn run() {
             commands::start_timer,
             commands::start_learning,
             commands::start_stopwatch,
+            commands::start_gaming,
             commands::cancel_routine,
             commands::stop_tracker,
             commands::skip_break,
