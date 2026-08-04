@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveContext,
+  AiPlan,
   AppSettings,
   BehaviorUsage,
   Dashboard,
@@ -67,4 +68,9 @@ export const ipc = {
   getDashboardSummary: () => invoke<DashboardSummary>("get_dashboard_summary"),
   setLauncherShortcut: (shortcut: string) => invoke<void>("set_launcher_shortcut", { shortcut }),
   getLauncherShortcut: () => invoke<string>("get_launcher_shortcut"),
+
+  // --- AI / STT / TTS -----------------------------------------------------
+  interpretCommand: (text: string) => invoke<AiPlan>("interpret_command", { text }),
+  transcribeAudio: (audioPath: string) => invoke<string>("transcribe_audio", { audioPath }),
+  speak: (text: string) => invoke<void>("speak", { text }),
 } as const;

@@ -6,9 +6,10 @@
   import CommandIcon from "./lib/CommandIcon.svelte";
   import TodoPanel from "./panels/TodoPanel.svelte";
   import type {
-    ActiveContext, AppSettings, CommandInput, Dashboard, DashboardSummary,
+    ActiveContext, AiPlan, AppSettings, CommandInput, Dashboard, DashboardSummary,
     LauncherCommand, Project, Theme, Todo,
   } from "./lib/types";
+  import { startRecording, stopRecording } from "tauri-plugin-mic-recorder-api";
 
   /** Which full-screen panel the overlay is showing, if any. Pure UI, not an IPC payload. */
   type Panel = "dashboard" | "settings" | "todos" | "projects";
@@ -39,6 +40,8 @@
   let projectPath = $state("");
   let launcherShortcut = $state("");
   let activeContext = $state<ActiveContext>({ app: "", title: "", workingDirectory: "" });
+  // Voice/AI affordance state. `voiceState` drives the search-bar indicator.
+  let voiceState = $state<"idle" | "listening" | "transcribing" | "thinking">("idle");
   let routine = $derived($timerStore);
   let filtered = $derived.by(() => commands
     .filter((command) => commandAvailable(command, activeContext))
@@ -153,6 +156,13 @@
     if (panel) return;
     if (event.key === "ArrowDown") { event.preventDefault(); selectedIndex = Math.min(activeListLength - 1, selectedIndex + 1); }
     if (event.key === "ArrowUp") { event.preventDefault(); selectedIndex = Math.max(0, selectedIndex - 1); }
+    // Ctrl/Cmd+Enter sends the typed query to the AI interpreter instead of
+    // running the highlighted list row.
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && query.trim()) {
+      event.preventDefault();
+      void runInterpreter(query.trim());
+      return;
+    }
     if (event.key === "Enter") {
       const chosen = picker ? pickerOptions[selectedIndex] : filtered[selectedIndex];
       if (!chosen) return;
@@ -268,6 +278,64 @@
     else if (routine) await ipc.cancelRoutine();
   }
   async function hide() { try { await ipc.hideOverlay(); } catch { /* browser preview */ } }
+  // --- Voice input + AI interpretation ------------------------------------
+  /** Click the mic to start/stop recording. On stop → transcribe → fill query. */
+  async function toggleVoice() {
+    if (voiceState === "listening") { await finishRecording(); return; }
+    if (voiceState !== "idle") return; // transcribing/thinking — ignore
+    error = "";
+    try {
+      voiceState = "listening";
+      await startRecording();
+    } catch (reason) {
+      voiceState = "idle";
+      error = message(reason, "Could not start recording. Is STT enabled in Settings?");
+    }
+  }
+  /** Stops the recording, sends it to the STT server, and fills the search box. */
+  async function finishRecording() {
+    let path: string;
+    try { path = await stopRecording(); } catch (reason) { voiceState = "idle"; error = message(reason, "Recording failed."); return; }
+    voiceState = "transcribing";
+    try {
+      const text = await ipc.transcribeAudio(path);
+      query = text;
+      selectedIndex = 0;
+      // With a transcription in hand, run it straight through the interpreter.
+      if (text.trim()) await runInterpreter(text);
+    } catch (reason) {
+      error = message(reason, "Could not transcribe. Is the Parakeet server running?");
+    } finally { voiceState = "idle"; focusSearch(); }
+  }
+  /** Sends free text (typed via ⌘/Ctrl+Enter or transcribed) to the LLM. */
+  async function runInterpreter(text: string) {
+    voiceState = "thinking";
+    error = "";
+    try {
+      const plan = await ipc.interpretCommand(text);
+      await runAiPlan(plan);
+    } catch (reason) {
+      error = message(reason, "Could not interpret. Is Ollama running and AI enabled?");
+    } finally { voiceState = "idle"; }
+  }
+  /** Maps an AI plan onto the existing routine starters. */
+  async function runAiPlan(plan: AiPlan) {
+    const arg = plan.arg ?? 0;
+    try {
+      switch (plan.action) {
+        case "focus": await ipc.startFocus(Math.min(4, Math.max(2, arg || 3))); break;
+        case "relax": await ipc.startRelax(arg || 15); break;
+        case "meditation": await ipc.startMeditation(arg || 10); break;
+        case "timer": await ipc.startTimer(arg || 30); break;
+        case "learning": await ipc.startLearning(); break;
+        case "stopwatch": await ipc.startStopwatch(); break;
+        case "gaming": await ipc.startGaming(); break;
+        case "cancel": await ipc.cancelRoutine(); break;
+        default: throw new Error(`AI returned unknown action: ${plan.action}`);
+      }
+      await hide();
+    } catch (reason) { error = message(reason, "Could not run the AI plan."); }
+  }
   const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toString().padStart(2, "0")}`;
   const longClock = (seconds: number) => `${Math.floor(seconds / 3600).toString().padStart(2, "0")}:${Math.floor((seconds % 3600) / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
   const title = (value: string) => value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -395,6 +463,17 @@
           spellcheck="false"
         />
         <kbd>Esc</kbd>
+        <button
+          type="button"
+          class="mic"
+          class:busy={voiceState !== "idle"}
+          class:listening={voiceState === "listening"}
+          aria-label={voiceState === "listening" ? "Stop recording" : "Voice input"}
+          title={voiceState === "listening" ? "Stop recording" : voiceState === "transcribing" ? "Transcribing…" : voiceState === "thinking" ? "Thinking…" : "Voice input (Ctrl+Enter interprets typed text)"}
+          onclick={toggleVoice}
+        >
+          {#if voiceState === "listening"}■{:else if voiceState === "transcribing"}⋯{:else if voiceState === "thinking"}?{:else}🎤{/if}
+        </button>
       </header>
       {#if routine}
         <button class="active-work" onclick={stopActive}>
